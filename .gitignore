@@ -1,0 +1,8 @@
+# 組み立ての出力と、試験で作られるファイル
+out/
+tests/work/
+*.rsp
+# tools\import_gs.ps1 が写す Ghostscript（大きいので入れない。照合の値は third_party/ghostscript.json）
+third_party/cache/
+# 署名の秘密鍵
+*.private.xml

@@ -1,0 +1,29 @@
+% 書き出した EPS を uplatex + dvipdfmx で確かめる（先に tests\test_addin.ps1 で tests\work\out_figs を作る）
+% wsl で: cd tests/latex && uplatex test.tex && dvipdfmx test.dvi
+\documentclass[uplatex,dvipdfmx]{jsarticle}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\pagecolor{yellow!25}
+\begin{document}
+\section*{pptXeps の書き出しの確認}
+図基準（余白 0）。背景を薄い黄色にして、図の背景が透明かを見る。枠は \verb|\fbox| で外枠を示す。
+
+\fboxsep=0pt
+\noindent
+\fbox{\includegraphics{../work/out_figs/s1_Figure.eps}}\hfill
+\fbox{\includegraphics{../work/out_figs/s2_Figure.eps}}
+
+\vspace{1em}\noindent
+\fbox{\includegraphics{../work/out_figs/s11_Figure.eps}}\hfill
+\fbox{\includegraphics[width=0.4\linewidth]{../work/out_figs/s8_Figure.eps}}
+
+\vspace{1em}\noindent
+スライド基準：\par\noindent
+\fbox{\includegraphics{../work/out_figs/s1_Slide.eps}}\hfill
+\fbox{\includegraphics{../work/out_figs/s3_Slide.eps}}
+
+\vspace{1em}\noindent
+画像になる図（透明度）と写真：\par\noindent
+\fbox{\includegraphics{../work/out_figs/s6_Figure.eps}}\hfill
+\fbox{\includegraphics{../work/out_figs/s10_Figure.eps}}
+\end{document}

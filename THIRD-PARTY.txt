@@ -1,0 +1,30 @@
+pptXeps {VERSION}
+Copyright (C) 2026 {AUTHOR}
+
+このプログラムは自由ソフトウェアです。GNU Affero General Public License 第 3 版（AGPL-3.0）の条件で、
+使う・写す・直す・配ることができます。無保証です。全文は、同じフォルダの LICENSE.txt にあります。
+
+この版のソース（組み立て方も入っています）
+  {SOURCE_URL}
+
+
+同梱しているほかの作者のソフト
+------------------------------
+
+Ghostscript {GS_VERSION}
+  作者          Artifex Software, Inc.  https://www.ghostscript.com/
+  著作権        Copyright (C) Artifex Software, Inc.
+  ライセンス    GNU Affero General Public License 第 3 版（全文は gs\COPYING）
+  入っているもの  gs\bin\gswin64c.exe と gs\bin\gsdll64.dll
+                （公式の 64 ビット版インストーラに入っているものを、手を加えずにそのまま入れています）
+  入手先        {GS_URL}
+  ソース        {GS_SOURCE}
+  使い方        pptXeps は、PDF から EPS への変換と、EPS の表示のために、これを別のプログラムとして動かします。
+
+
+入れていないもの
+----------------
+
+Ghostscript が動くには、Microsoft の「Visual C++ 再頒布可能パッケージ（x64）」が必要です。これは同梱していません。
+この PC にないときだけ、Setup が、聞いたうえで Microsoft の次の場所から取って入れます。
+入手先（Microsoft）  https://aka.ms/vs/17/release/vc_redist.x64.exe

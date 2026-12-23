@@ -1,0 +1,11 @@
+{
+  "version": "10.08.1",
+  "url": "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10081/gs10081w64.exe",
+  "installerSha256": "e661bfbbbbbd3935a5b6f26dd5e5856e3b1434288178a1132be1cdd5fc28adb8",
+  "source": "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10081/ghostscript-10.08.1.tar.gz",
+  "files": {
+    "gswin64c.exe": "88daecc0b6477cf9695c80d2247854a18d8852032ac78b4c9038b45968c76d5f",
+    "gsdll64.dll": "5e9c29df83628ed199a8fd9d69baeb89eed8cc793c6d0eababb89b8b2dfd1e52",
+    "COPYING": "57c8ff33c9c0cfc3ef00e650a1cc910d7ee479a8bc509f6c9209a7c2a11399d6"
+  }
+}
