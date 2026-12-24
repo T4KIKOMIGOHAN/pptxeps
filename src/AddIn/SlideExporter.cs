@@ -162,7 +162,7 @@ namespace PptxEps.AddIn
             if (!r.Ok) return r.Reason;
             File.WriteAllBytes(pdfPath, r.Pdf);
             // コピーから作る方法に戻るときは、そちらで調べ直すので、ここまで来たときだけ渡す
-            if (scan != null) { scan.Effects.AddRange(found.Effects); scan.Images.AddRange(found.Images); }
+            if (scan != null) { scan.Effects.AddRange(found.Effects); scan.Images.AddRange(found.Images); scan.Weights.AddRange(found.Weights); }
             Log.Write("時間（PowerPoint）: 直接の PDF：確かめる " + tCheck + " ms、図形を調べる " + tScan + " ms、PDF " + tPdf + " ms、背景を取り除く " + sw.ElapsedMilliseconds + " ms");
             return "";
         }
@@ -470,11 +470,15 @@ namespace PptxEps.AddIn
         ///          これがあると Ghostscript がページ全体を 1 枚の画像にする。
         /// Images ：写真、グラデーション、図やテクスチャの塗り。その部分だけが画像になる
         ///          （グラデーションは PowerPoint が PDF にするときに画像にする）。
+        /// Weights：太さを変えられる書体を使っていて、PowerPoint が画面と違う太さで PDF に入れるもの（FontCheck.WeightIsLost）。
         /// </summary>
         public sealed class ShapeScan
         {
             public readonly List<string> Effects = new List<string>();
             public readonly List<string> Images = new List<string>();
+            public readonly List<string> Weights = new List<string>();
+            internal readonly Dictionary<string, bool> WeightLost = new Dictionary<string, bool>(), Restricted = new Dictionary<string, bool>(); // 書体ごとの答え
+            internal int TextRuns; // 調べた文字の並びの数
             public int Count { get { return Effects.Count + Images.Count; } }
         }
 
@@ -516,7 +520,62 @@ namespace PptxEps.AddIn
             string effect = EffectReason(sh);
             if (effect.Length > 0) scan.Effects.Add(PdfToEps.ShapeLabel(name, effect));
             string image = ImageReason(sh, type);
+            ScanFonts(sh, name, scan, ref image);
             if (image.Length > 0) scan.Images.Add(PdfToEps.ShapeLabel(name, image));
+        }
+
+        /// <summary>図形（表なら、すべての升目）の文字の書体を調べる。埋め込めない書体があれば、image に書き足す。</summary>
+        static void ScanFonts(PowerPoint.Shape sh, string name, ShapeScan scan, ref string image)
+        {
+            List<string> weights = new List<string>(), restricted = new List<string>();
+            try
+            {
+                if (sh.HasTable == Office.MsoTriState.msoTrue)
+                {
+                    PowerPoint.Table table = sh.Table;
+                    int rows = table.Rows.Count, cols = table.Columns.Count;
+                    for (int r = 1; r <= rows; r++)
+                        for (int c = 1; c <= cols && scan.TextRuns < MaxTextRuns; c++) ScanFonts(table.Cell(r, c).Shape, scan, weights, restricted);
+                    Release(table);
+                }
+                else ScanFonts(sh, scan, weights, restricted);
+            }
+            catch (Exception ex) { Log.Write("書体を調べられませんでした: " + ex.Message); }
+            if (weights.Count > 0) scan.Weights.Add(PdfToEps.ShapeLabel(name, string.Join("・", weights.ToArray())));
+            if (restricted.Count > 0) image += (image.Length > 0 ? "・" : "") + "埋め込みが許されていない書体 " + string.Join("・", restricted.ToArray());
+        }
+
+        /// <summary>1 枚で調べる文字の並びの数の上限（文字の飾りがとても細かいスライドで、書き出しを待たせないため）。</summary>
+        const int MaxTextRuns = 500;
+
+        static void ScanFonts(PowerPoint.Shape sh, ShapeScan scan, List<string> weights, List<string> restricted)
+        {
+            if (sh.HasTextFrame != Office.MsoTriState.msoTrue || sh.TextFrame.HasText != Office.MsoTriState.msoTrue) return;
+            PowerPoint.TextRange all = sh.TextFrame.TextRange;
+            int n = all.Runs(-1, -1).Count;
+            for (int i = 1; i <= n && scan.TextRuns < MaxTextRuns; i++, scan.TextRuns++)
+            {
+                PowerPoint.TextRange run = all.Runs(i, 1);
+                PowerPoint.Font f = run.Font;
+                bool latin = false, asian = false;
+                foreach (char c in run.Text ?? "") { if (c >= 0x2E80) asian = true; else if (c > ' ') latin = true; }
+                bool bold = f.Bold == Office.MsoTriState.msoTrue;
+                if (latin) CheckFont(f.Name, bold, scan, weights, restricted);
+                if (asian) CheckFont(f.NameFarEast, bold, scan, weights, restricted);
+                Release(f); Release(run);
+            }
+            Release(all);
+        }
+
+        static void CheckFont(string face, bool bold, ShapeScan scan, List<string> weights, List<string> restricted)
+        {
+            if (string.IsNullOrEmpty(face)) return;
+            bool yes;
+            string key = face + (bold ? "|b" : "|");
+            if (!scan.WeightLost.TryGetValue(key, out yes)) scan.WeightLost[key] = yes = FontCheck.WeightIsLost(face, bold);
+            if (yes && !weights.Contains(face)) weights.Add(face);
+            if (!scan.Restricted.TryGetValue(face, out yes)) scan.Restricted[face] = yes = FontCheck.IsRestricted(face);
+            if (yes && !restricted.Contains(face)) restricted.Add(face);
         }
 
         static string EffectReason(PowerPoint.Shape sh)
@@ -562,6 +621,16 @@ namespace PptxEps.AddIn
                 }
             }
             catch (Exception) { }
+            try
+            {
+                if (sh.HasTextFrame == Office.MsoTriState.msoTrue && sh.TextFrame2.HasText == Office.MsoTriState.msoTrue)
+                {
+                    Office.MsoFillType ft = sh.TextFrame2.TextRange.Font.Fill.Type;
+                    if (ft == Office.MsoFillType.msoFillGradient) return "文字のグラデーション";
+                    if (ft == Office.MsoFillType.msoFillPicture || ft == Office.MsoFillType.msoFillTextured) return "文字の図の塗り";
+                }
+            }
+            catch (Exception) { }
             return "";
         }
 
@@ -586,6 +655,7 @@ namespace PptxEps.AddIn
                 ExportSlidePdf(app, t, pdf, tmp.Path, scan);
                 if (scan.Effects.Count > 0) Log.Write("効果のある図形: " + string.Join(" ", scan.Effects.ToArray()));
                 if (scan.Images.Count > 0) Log.Write("画像になる図形: " + string.Join(" ", scan.Images.ToArray()));
+                if (scan.Weights.Count > 0) Log.Write("太さが変わる図形: " + string.Join(" ", scan.Weights.ToArray()));
 
                 ConvertOptions o = new ConvertOptions();
                 o.Mode = mode;
@@ -594,6 +664,7 @@ namespace PptxEps.AddIn
                 o.SlideHeightPt = t.SlideHeight;
                 o.EffectShapes.AddRange(scan.Effects);
                 o.ImageShapes.AddRange(scan.Images);
+                o.WeightShapes.AddRange(scan.Weights);
                 Func<CancellationToken, ConvertResult> work = ct => PdfToEps.Convert(pdf, o, ct, prepared);
                 ConvertResult r = runner != null ? runner(work) : work(CancellationToken.None);
                 FileUtil.WriteAtomically(dest, r.Eps);

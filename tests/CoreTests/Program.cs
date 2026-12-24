@@ -54,6 +54,8 @@ namespace PptxEps.Tests
                 TestHostileEps();
                 TestPdfBackground();
                 TestPdfBackgroundReal();
+                TestFonts();
+                TestJapanese();
                 if (args.Length > 0) TestConvert(args[0]);
             }
             catch (Exception ex)
@@ -1339,6 +1341,90 @@ namespace PptxEps.Tests
             Check(g.Ok && g.StdOut.Trim().Length == 0 && Ghostscript.TryParseBBoxOutput(g.StdErr, out b) && expected.Contains(b, 0.5) && b.Contains(expected, 3), name + ": 図だけが残る " + g.Describe());
         }
 
+        /// <summary>書体を埋め込まずに、名前だけを書いた PDF（PowerPoint は Times New Roman と Arial をこう書く）。</summary>
+        static byte[] NamedFontPdf(string font)
+        {
+            const string c = "BT /F1 200 Tf 50 100 Td (Qg) Tj ET";
+            return B("%PDF-1.4\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n2 0 obj\n<</Type/Pages/Count 1/Kids[3 0 R]>>\nendobj\n"
+                + "3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 300]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>\nendobj\n"
+                + "4 0 obj\n<</Length " + c.Length + ">>\nstream\n" + c + "\nendstream\nendobj\n"
+                + "5 0 obj\n<</Type/Font/Subtype/TrueType/BaseFont/" + font + "/Encoding/WinAnsiEncoding>>\nendobj\ntrailer\n<</Root 1 0 R>>\n%%EOF\n");
+        }
+
+        static void TestFonts()
+        {
+            // 対応表
+            string none = FontMap.Text("C:/no such folder/");
+            Check(none == "% pptXeps\n", "書体のファイルがなければ、何も書かない: " + none);
+            Check(FontMap.Text("C:/a)b/") == none && FontMap.Text("C:/日本/") == none, "PostScript に書けない場所は使わない");
+            string fonts = Environment.GetFolderPath(Environment.SpecialFolder.Fonts).Replace('\\', '/') + "/";
+            string text = FontMap.Text(fonts);
+            Check(text.StartsWith(none, StringComparison.Ordinal) && text.Contains("/TimesNewRomanPS-ItalicMT (" + fonts + "timesi.ttf) ;\n") && text.Contains("/ArialMT ("), "対応表: " + text);
+
+            // Ghostscript が、この PC の書体で描くか。ほかの名前は、今までどおり Ghostscript の書体になるか
+            GhostscriptInfo gs = Ghostscript.Find();
+            using (TempDir t = new TempDir("test"))
+            {
+                FontMap.Write(t.Path);
+                foreach (string[] c in new[] { new[] { "TimesNewRomanPSMT", "/times.ttf" }, new[] { "Arial-BoldItalicMT", "/arialbi.ttf" }, new[] { "Helvetica", "/NimbusSans" }, new[] { "NoSuchFont", "%rom%" } })
+                {
+                    File.WriteAllBytes(t.File("f.pdf"), NamedFontPdf(c[0]));
+                    GsResult g = Ghostscript.Run(gs, new[] { "-dSAFER", "-dBATCH", "-dNOPAUSE", FontMap.Include, FontMap.Use, FontMap.Permit, "-sDEVICE=bbox", "f.pdf" }, t.Path, 60000, CancellationToken.None);
+                    string said = g.StdOut + g.StdErr;
+                    BBox b;
+                    Check(g.Ok && said.Contains(c[1]) && !said.Contains("error executing") && Ghostscript.TryParseBBoxOutput(said, out b), c[0] + " → " + c[1] + ": " + g.Describe());
+                }
+                File.WriteAllBytes(t.File("times.pdf"), NamedFontPdf("TimesNewRomanPSMT"));
+                ConvertOptions o = new ConvertOptions();
+                o.WeightShapes.Add("「図」（Noto Sans JP）");
+                ConvertResult r = PdfToEps.Convert(t.File("times.pdf"), o, CancellationToken.None);
+                Check(r.HasContent && r.ImageCount == 0 && !EpsFile.ContainsFont(r.Eps), "埋め込みのない書体も輪郭になる");
+                Check(r.Warnings.Count == 1 && r.Warnings[0].Contains("太さ") && r.Warnings[0].Contains("Noto Sans JP"), "太さの注意: " + string.Join(" / ", r.Warnings.ToArray()));
+            }
+
+            // 太さを変えられる書体
+            byte[] fvar = new byte[56];
+            fvar[1] = 1; fvar[5] = 16; fvar[7] = 2; fvar[9] = 2; fvar[11] = 20;
+            Buffer.BlockCopy(B("wdth"), 0, fvar, 16, 4); fvar[25] = 100;
+            Buffer.BlockCopy(B("wght"), 0, fvar, 36, 4); fvar[44] = 1; fvar[45] = 0x90;
+            double w;
+            Check(FontCheck.TryDefaultWeight(fvar, out w) && w == 400, "fvar の太さのもとの値: " + w);
+            byte[] cut = new byte[50];
+            Buffer.BlockCopy(fvar, 0, cut, 0, 50);
+            Check(!FontCheck.TryDefaultWeight(cut, out w) && !FontCheck.TryDefaultWeight(new byte[3], out w) && !FontCheck.TryDefaultWeight(null, out w), "途中で切れた fvar");
+            Check(!FontCheck.WeightIsLost("Bahnschrift", false) && FontCheck.WeightIsLost("Bahnschrift", true), "Bahnschrift は、太字だけ太さが変わる");
+            Check(!FontCheck.WeightIsLost("Arial", true) && !FontCheck.WeightIsLost("", true) && !FontCheck.WeightIsLost(new string('あ', 40), true), "ふつうの書体・おかしな名前");
+            Check(FontCheck.IsRestrictedType(2) && FontCheck.IsRestrictedType(0x102) && !FontCheck.IsRestrictedType(0) && !FontCheck.IsRestrictedType(4) && !FontCheck.IsRestrictedType(8) && !FontCheck.IsRestrictedType(6), "埋め込みの許可の印");
+            Check(!FontCheck.IsRestricted("Arial") && !FontCheck.IsRestricted(""), "Arial は埋め込める");
+        }
+
+        /// <summary>PowerPoint が日本語の文字（横書き・縦書き）と Times New Roman を入れて出した PDF を、最後まで変換する。</summary>
+        static void TestJapanese()
+        {
+            using (TempDir t = new TempDir("test"))
+            {
+                PdfBackgroundResult p = PdfBackground.Remove(Material("japanese.pdf"), 0);
+                Check(p.Ok, "japanese.pdf: " + p.Reason);
+                if (!p.Ok) return;
+                File.WriteAllBytes(t.File("j.pdf"), p.Pdf);
+                ConvertOptions o = new ConvertOptions();
+                o.Mode = FrameMode.Figure;
+                ConvertResult r = PdfToEps.Convert(t.File("j.pdf"), o, CancellationToken.None);
+                Check(r.HasContent && r.ImageCount == 0 && !r.PageRasterized && !EpsFile.ContainsFont(r.Eps) && r.Warnings.Count == 0,
+                    "日本語の文字が、画像にも書体にもならずに輪郭で入る: 画像 " + r.ImageCount + " " + string.Join(" / ", r.Warnings.ToArray()));
+                // 日本語のフォルダと名前に保存して、読み直す
+                string dir = t.File("図 フォルダ①");
+                Directory.CreateDirectory(dir);
+                string dest = Path.Combine(dir, "圧縮機\uD842\uDFB7.eps");
+                FileUtil.WriteAtomically(dest, r.Eps);
+                using (TempDir view = new TempDir("view"))
+                {
+                    PptxEps.Viewer.EpsDocument d = PptxEps.Viewer.EpsDocument.Load(dest, Ghostscript.Find(), view.Path, CancellationToken.None);
+                    Check(d.HasContent && d.Warnings.Count == 0 && d.Prerendered != null && !d.HasRaster, "ビューアで開ける: " + string.Join(" / ", d.Warnings.ToArray()));
+                    Check(d.Content.Contains(r.Content, 0.5) && r.Content.Contains(d.Content, 0.5), "描かれている範囲が PDF と同じ: " + d.Content + " / " + r.Content);
+                }
+            }
+        }
         static void TestConvert(string dir)
         {
             GhostscriptInfo gs = Ghostscript.Find();

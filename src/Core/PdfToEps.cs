@@ -34,6 +34,8 @@ namespace PptxEps.Core
         public readonly List<string> EffectShapes = new List<string>();
         /// <summary>写真・グラデーションなど、その部分が画像になる図形（同じ形）。</summary>
         public readonly List<string> ImageShapes = new List<string>();
+        /// <summary>太さを変えられる書体を使っていて、画面と違う太さになる図形（同じ形。理由は書体の名前）。</summary>
+        public readonly List<string> WeightShapes = new List<string>();
     }
 
     public sealed class ConvertResult
@@ -63,6 +65,7 @@ namespace PptxEps.Core
         static readonly string[] Common = { "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE" };
 
         static readonly string[] EpsArgs = Args(
+            FontMap.Include, FontMap.Use, FontMap.Permit, // Times New Roman と Arial を、似た書体に替えずに描く
             "-sDEVICE=eps2write",
             "-dNoOutputFonts",            // 文字を図形（アウトライン）にする
             "-dAutoRotatePages=/None",    // 縦書きの文字が多くてもページを回さない
@@ -71,7 +74,7 @@ namespace PptxEps.Core
             // eps2write では圧縮のしかたを指定できない：9.52 で rangecheck になる）
             "-dDownsampleColorImages=false", "-dDownsampleGrayImages=false", "-dDownsampleMonoImages=false",
             "-sOutputFile=out.eps", "in.pdf");
-        static readonly string[] BoxArgs = Args("-sDEVICE=bbox", "-dFirstPage=1", "-dLastPage=1", "in.pdf");
+        static readonly string[] BoxArgs = Args(FontMap.Include, FontMap.Use, FontMap.Permit, "-sDEVICE=bbox", "-dFirstPage=1", "-dLastPage=1", "in.pdf");
         static readonly string[] ProbeArgs = Args("-sDEVICE=bbox", "-dEPSCrop", "probe.eps");
 
         public readonly GhostscriptInfo Gs;
@@ -89,6 +92,7 @@ namespace PptxEps.Core
         {
             Gs = gs;
             Dir = new TempDir("conv");
+            FontMap.Write(Dir.Path); // Ghostscript は起動のときに読むので、先に書く
             if (!start) return;
             eps = new WaitingGhostscript(gs, EpsArgs, Dir.Path);
             box = new WaitingGhostscript(gs, BoxArgs, Dir.Path);
@@ -309,6 +313,10 @@ namespace PptxEps.Core
                         ? "図の一部が画像として入りました: " + names + "。画像の部分は、大きく拡大すると荒く見えることがあります。"
                         : "写真やグラデーションなどが、画像として入りました。画像の部分は、大きく拡大すると荒く見えることがあります。");
                 }
+                if (opt.WeightShapes.Count > 0)
+                    res.Warnings.Add("文字の太さが、画面と違っています: " + FormatNames(opt.WeightShapes) + "。"
+                        + "太さを変えられる書体（可変フォント）は、PowerPoint が、選んだ太さではなく、もとの太さで書き出すためです。"
+                        + "游ゴシックやメイリオなど、ほかの書体に替えると、画面どおりの太さになります。");
                 if (EpsFile.ContainsFont(final))
                     res.Warnings.Add("一部の文字が、図形にならずに書体のまま入りました。");
 
