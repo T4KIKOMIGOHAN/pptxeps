@@ -99,11 +99,14 @@ namespace PptxEps.Setup
             using (RegistryKey k = h.OpenSubKey(@"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full")) if (k != null) release = k.GetValue("Release");
             if (!(release is int) || (int)release < 461808) throw new SetupException(ExitCodes.Requirement, ".NET Framework 4.7.2 以上が必要です。Windows Update で Windows を新しくしてから、もう一度試してください。");
             CheckVcRuntime();
-            long need = payloadSize + 50L * 1024 * 1024;
+            long need = NeededSpace(payloadSize);
             long free = long.MaxValue;
             try { free = new DriveInfo(Path.GetPathRoot(Layout.Root)).AvailableFreeSpace; } catch (Exception) { }
             if (free < need) throw new SetupException(ExitCodes.Requirement, "ディスクの空きが足りません。あと " + (need - free) / (1024 * 1024) + " MB 以上空けてから、もう一度試してください。");
         }
+
+        /// <summary>入れるのに要る空き容量（入れたあとの大きさ＋余裕）。</summary>
+        public static long NeededSpace(long payloadSize) { return payloadSize + 50L * 1024 * 1024; }
 
         /// <summary>
         /// Visual C++ の部品がなければ、案内の文で止まる。ここでは取りに行かない（自動更新と /quiet も、ここを通る）。
@@ -120,9 +123,11 @@ namespace PptxEps.Setup
         /// <summary>
         /// payload を入れて、今の版にする。失敗したら元に戻して、誤りを投げる。
         /// update が true のときは、PowerPoint の側の設定（アドインの読み込み）に触らない（使う人が外していれば、外したままにする）。
+        /// progress は、進み具合（0〜1）と、今していることの 1 行（変わらなければ null）を知らせる口。画面のある Setup だけが使う。
         /// </summary>
-        public static void Install(Payload payload, bool update)
+        public static void Install(Payload payload, bool update, Action<double, string> progress = null)
         {
+            if (progress == null) progress = (v, s) => { };
             string version = payload.Manifest.Version;
             string dest = Layout.VersionDir(version);
             Undo undo = new Undo();
@@ -135,10 +140,13 @@ namespace PptxEps.Setup
                 if (!IsIntact(dest, payload.Manifest))
                 {
                     staging = Path.Combine(Layout.Versions, ".staging-" + Files.RandomName());
-                    payload.Extract(staging);
+                    progress(0, "ファイルをコピーしています…");
+                    payload.Extract(staging, n => progress(CopyShare * n / Math.Max(1, payload.TotalSize), null));
                     Fault.Point("extracted");
+                    progress(CopyShare, "コピーしたファイルを確かめています…");
                     string bad = payload.Manifest.FindMismatch(staging);
                     if (bad != null) throw new IOException("書き込んだファイルが、元と違う: " + bad);
+                    progress(TestFrom, "この PC で動くかを確かめています…");
                     SelfTest(staging);
                     Fault.Point("selftest");
                     if (Directory.Exists(dest))
@@ -151,9 +159,14 @@ namespace PptxEps.Setup
                     Files.MoveDirectory(staging, dest);
                     undo.Add("フォルダ " + dest, () => { if (!Files.TryDiscard(dest)) throw new IOException("使用中"); });
                 }
-                else SelfTest(dest);
+                else
+                {
+                    progress(TestFrom, "この PC で動くかを確かめています…");
+                    SelfTest(dest);
+                }
                 Fault.Point("renamed");
 
+                progress(RegisterFrom, "Windows と PowerPoint に登録しています…");
                 Activate(dest, version, payload.TotalSize, update, undo);
                 undo.Commit();
             }
@@ -172,14 +185,17 @@ namespace PptxEps.Setup
             AfterInstall(version);
         }
 
+        // 進み具合の棒の割り振り（かかる時間のおおよその割合）。残りは、登録と片付け
+        const double CopyShare = 0.6, TestFrom = 0.7, RegisterFrom = 0.9;
+
         const string NotRestored = "pptxeps.NotRestored";
 
         /// <summary>入れるのに失敗したあと、この PC がどうなっているかの説明（画面に出す）。</summary>
         public static string StateAfterFailure(Exception ex)
         {
             return ex.Data.Contains(NotRestored)
-                ? "入れる前の状態に戻しきれませんでした。Windows を再起動してから、もう一度この Setup を動かすと、直せます。"
-                : "この PC は、入れる前の状態のままです。";
+                ? "インストールする前の状態に戻しきれませんでした。Windows を再起動してから、もう一度この Setup を動かすと、直せます。"
+                : "この PC は、インストールする前の状態のままです。";
         }
 
         static void AfterInstall(string version)

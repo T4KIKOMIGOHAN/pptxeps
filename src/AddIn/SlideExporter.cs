@@ -75,9 +75,7 @@ namespace PptxEps.AddIn
             t.SlideId = slide.SlideID;
             string name = "";
             try { name = t.Presentation.Name ?? ""; } catch (Exception) { }
-            string ext = Path.GetExtension(name);
-            if (!string.IsNullOrEmpty(ext) && ext.Length <= 5) name = name.Substring(0, name.Length - ext.Length);
-            t.PresentationName = name;
+            t.PresentationName = FileUtil.WithoutPresentationExt(name);
             string dir = "";
             try { dir = t.Presentation.Path ?? ""; } catch (Exception) { }
             // クラウドに置いたファイルでは https:// になっている。そのときは使わない
@@ -130,13 +128,16 @@ namespace PptxEps.AddIn
             if (reason.Length > 0) return reason;
             long tCheck = sw.ElapsedMilliseconds; sw.Restart();
 
-            // 図形は、コピーから作るときと同じように PDF より先に調べる。調べると文字の配置が計算し直されるらしく、
-            // あとにすると、そのスライドの最初の書き出しだけ、文字が 0.1 pt ずれることがある（2026-12-22 に確かめた）
+            // 図形は、コピーから作るときと同じように PDF より先に調べる。PowerPoint の PDF は、スライドを表示した直後（1 秒ほど）は
+            // 文字の位置が 0.1 pt ほど揺れることがある（長い文字のスライドでは、そのあとも、まれに揺れる）。先に調べると、その間に落ち着く。
+            // 調べる呼び出しそのものは PDF を変えない（落ち着いたスライドでは、調べても調べなくても同じ。2026-12-26 に確かめた）
             ShapeScan found = new ShapeScan();
+            found.Owner = t.Presentation;
             if (scan != null)
             {
                 try { ScanShapes(t.Slide.Shapes, found, true); }
                 catch (Exception ex) { Log.Write("画像になる図形を調べられませんでした: " + ex.Message); }
+                scan.Earlier = found; // コピーから作る方法に戻ったときのため
             }
             long tScan = sw.ElapsedMilliseconds; sw.Restart();
 
@@ -162,7 +163,7 @@ namespace PptxEps.AddIn
             if (!r.Ok) return r.Reason;
             File.WriteAllBytes(pdfPath, r.Pdf);
             // コピーから作る方法に戻るときは、そちらで調べ直すので、ここまで来たときだけ渡す
-            if (scan != null) { scan.Effects.AddRange(found.Effects); scan.Images.AddRange(found.Images); scan.Weights.AddRange(found.Weights); }
+            if (scan != null) scan.Take(found);
             Log.Write("時間（PowerPoint）: 直接の PDF：確かめる " + tCheck + " ms、図形を調べる " + tScan + " ms、PDF " + tPdf + " ms、背景を取り除く " + sw.ElapsedMilliseconds + " ms");
             return "";
         }
@@ -324,7 +325,8 @@ namespace PptxEps.AddIn
 
                 try
                 {
-                    t.Presentation.SaveCopyAs(copyPath, PowerPoint.PpSaveAsFileType.ppSaveAsOpenXMLPresentation, Office.MsoTriState.msoFalse);
+                    t.Presentation.SaveCopyAs(copyPath, PowerPoint.PpSaveAsFileType.ppSaveAsOpenXMLPresentation,
+                        Office.MsoTriState.msoTriStateMixed /* 書体の埋め込みは、もとのまま。msoFalse だと外れて、この PC にない書体が替わる */);
                 }
                 catch (COMException ex)
                 {
@@ -365,8 +367,13 @@ namespace PptxEps.AddIn
                 tEdit = sw.ElapsedMilliseconds; sw.Restart();
                 if (scan != null)
                 {
-                    try { ScanShapes(target.Shapes, scan, false); }
+                    // 直接の方法で使った時間も、上限に数える。時間が足りなければ、直接の方法で調べた結果を使う
+                    ShapeScan now = new ShapeScan();
+                    now.Owner = copy;
+                    if (scan.Earlier != null) now.SpentMs = scan.Earlier.SpentMs;
+                    try { if (scan.Earlier == null || !scan.Earlier.Stopped) ScanShapes(target.Shapes, now, false); }
                     catch (Exception ex) { Log.Write("画像になる図形を調べられませんでした: " + ex.Message); }
+                    scan.Take(scan.Earlier != null && (scan.Earlier.Stopped || now.Stopped) ? scan.Earlier : now);
                 }
 
                 tScan = sw.ElapsedMilliseconds; sw.Restart();
@@ -471,167 +478,519 @@ namespace PptxEps.AddIn
         /// Images ：写真、グラデーション、図やテクスチャの塗り。その部分だけが画像になる
         ///          （グラデーションは PowerPoint が PDF にするときに画像にする）。
         /// Weights：太さを変えられる書体を使っていて、PowerPoint が画面と違う太さで PDF に入れるもの（FontCheck.WeightIsLost）。
+        /// Missing：この PC に見つからない書体を使っていて、PowerPoint が別の書体で描くもの（FontCheck.IsInstalled）。
         /// </summary>
         public sealed class ShapeScan
         {
             public readonly List<string> Effects = new List<string>();
             public readonly List<string> Images = new List<string>();
             public readonly List<string> Weights = new List<string>();
-            internal readonly Dictionary<string, bool> WeightLost = new Dictionary<string, bool>(), Restricted = new Dictionary<string, bool>(); // 書体ごとの答え
-            internal int TextRuns; // 調べた文字の並びの数
+            public readonly List<string> Missing = new List<string>();
+            internal readonly Dictionary<string, bool> WeightLost = new Dictionary<string, bool>(), Restricted = new Dictionary<string, bool>(), Absent = new Dictionary<string, bool>(); // 書体ごとの答え
+            /// <summary>時間の上限（ScanLimitMs）で、途中でやめたか。</summary>
+            public bool Stopped;
+            internal long SpentMs; // 調べるのにかかった時間
+            internal ShapeScan Earlier; // 直接の方法で調べた結果
+            internal int Cells, TextRuns; // 調べた表の升目の数と、文字の並びの数
+            internal PowerPoint.Presentation Owner; // 調べている図形のプレゼンテーション（埋め込まれた書体を見るため）
+            internal List<string> Embedded; // その中に埋め込まれた書体の名前（まだ調べていなければ null）
             public int Count { get { return Effects.Count + Images.Count; } }
-        }
-
-        /// <summary>skipFooters は、消さずに残っているスライド番号・フッター・日付（図に入らない）を飛ばすか。</summary>
-        static void ScanShapes(PowerPoint.Shapes shapes, ShapeScan scan, bool skipFooters)
-        {
-            int n = shapes.Count;
-            for (int i = 1; i <= n && scan.Count < 100; i++)
+            internal void Take(ShapeScan o)
             {
-                PowerPoint.Shape sh = shapes[i];
-                try { if (!skipFooters || FooterType(sh) == PowerPoint.PpPlaceholderType.ppPlaceholderMixed) ScanShape(sh, scan, 0); }
-                finally { Release(sh); }
+                Effects.AddRange(o.Effects); Images.AddRange(o.Images); Weights.AddRange(o.Weights); Missing.AddRange(o.Missing);
+                Stopped = o.Stopped;
             }
         }
 
-        static void ScanShape(PowerPoint.Shape sh, ShapeScan scan, int depth)
+        /// <summary>
+        /// 図形を調べる時間の、1 回の書き出しでの上限（ms）。大きな表や、図形のとても多いスライドで、書き出しを待たせないため。
+        /// 調べた結果は注意の文にしか使わないので、途中でやめても、できる EPS は変わらない。
+        /// </summary>
+        internal static int ScanLimitMs = 1500;
+
+        /// <summary>1 つの図形（表なら 1 つの升目）で見つかったこと。</summary>
+        sealed class Found
         {
+            public readonly List<string> Effects = new List<string>(), Images = new List<string>(), Weights = new List<string>(), Restricted = new List<string>(), Missing = new List<string>();
+            public void Merge(Found o)
+            {
+                foreach (string s in o.Effects) Add(Effects, s);
+                foreach (string s in o.Images) Add(Images, s);
+                foreach (string s in o.Weights) Add(Weights, s);
+                foreach (string s in o.Restricted) Add(Restricted, s);
+                foreach (string s in o.Missing) Add(Missing, s);
+            }
+        }
+
+        static void Add(List<string> list, string s) { if (s.Length > 0 && !list.Contains(s)) list.Add(s); }
+
+        /// <summary>調べる 1 つ分：図形、SmartArt の中の図形、表の升目。</summary>
+        sealed class Part
+        {
+            public PowerPoint.Shape Sh;
+            public readonly Found F = new Found();
+            public bool HasText, HasChart;
+        }
+
+        /// <summary>名前を付けて伝える 1 つ分（表や SmartArt は、中身をまとめて 1 つ）。Top は、スライドの何番目の図形の中か。</summary>
+        sealed class Unit
+        {
+            public string Name = "";
+            public int Top;
+            public readonly List<Part> Parts = new List<Part>();
+        }
+
+        /// <summary>1 回の走査の途中の状態。</summary>
+        sealed class Walk
+        {
+            public ShapeScan Scan;
+            public int Top;
+            public readonly List<Unit> Units = new List<Unit>();
+            public readonly Stopwatch Clock = Stopwatch.StartNew();
+            public bool TimeUp()
+            {
+                if (!Scan.Stopped && Scan.SpentMs + Clock.ElapsedMilliseconds >= ScanLimitMs) Scan.Stopped = true;
+                return Scan.Stopped;
+            }
+        }
+
+        /// <summary>
+        /// skipFooters は、消さずに残っているスライド番号・フッター・日付（図に入らない）を飛ばすか。
+        /// PowerPoint への問い合わせは 1 回ずつに時間がかかるので、同じものを取り直さず、文字のない図形や升目では文字のことを聞かない。
+        /// 時間の上限で途中でやめても大事な注意が残るように、図全体を画像にする効果を、すべての図形について先に調べ、書体はそのあとにする。
+        /// </summary>
+        static void ScanShapes(PowerPoint.Shapes shapes, ShapeScan scan, bool skipFooters)
+        {
+            Walk w = new Walk();
+            w.Scan = scan;
+            int n = shapes.Count, looked = 0, fonts = 0;
+            try
+            {
+                try
+                {
+                    int hits = 0, counted = 0; // 伝えることのある図形が 100 個になったら、それより後ろは調べない
+                    for (int i = 1; i <= n && hits < 100 && !w.TimeUp(); i++)
+                    {
+                        w.Top = i;
+                        PowerPoint.Shape sh = shapes[i];
+                        if (!skipFooters || FooterType(sh) == PowerPoint.PpPlaceholderType.ppPlaceholderMixed) LookShape(sh, w, 0);
+                        else Release(sh);
+                        if (!scan.Stopped) looked++;
+                        for (; counted < w.Units.Count; counted++)
+                        {
+                            if (w.Units[counted].Parts.Exists(p => p.F.Effects.Count > 0)) hits++;
+                            if (w.Units[counted].Parts.Exists(p => p.F.Images.Count > 0)) hits++;
+                        }
+                    }
+                }
+                catch (Exception ex) { Log.Write("画像になる図形を調べられませんでした: " + ex.Message); }
+
+                foreach (Unit u in w.Units)
+                {
+                    foreach (Part p in u.Parts)
+                    {
+                        if (w.TimeUp()) break;
+                        if (!p.HasText && !p.HasChart) continue;
+                        try
+                        {
+                            if (p.HasText) ScanFonts(p.Sh, w, p.F);
+                            if (p.HasChart) ScanChartFonts(p.Sh.Chart, w, p.F);
+                        }
+                        catch (Exception ex) { Log.Write("書体を調べられませんでした: " + ex.Message); }
+                    }
+                    if (scan.Stopped) break;
+                    fonts++;
+                }
+
+                int top = 0;
+                foreach (Unit u in w.Units)
+                {
+                    if (u.Top != top && scan.Count >= 100) break;
+                    top = u.Top;
+                    Found f = new Found();
+                    foreach (Part p in u.Parts) f.Merge(p.F);
+                    if (f.Restricted.Count > 0) f.Images.Add("埋め込みが許されていない書体 " + string.Join("・", f.Restricted.ToArray()));
+                    Report(scan.Effects, u.Name, f.Effects);
+                    Report(scan.Images, u.Name, f.Images);
+                    Report(scan.Weights, u.Name, f.Weights);
+                    Report(scan.Missing, u.Name, f.Missing);
+                }
+            }
+            finally
+            {
+                foreach (Unit u in w.Units) foreach (Part p in u.Parts) Release(p.Sh);
+                scan.SpentMs += w.Clock.ElapsedMilliseconds;
+            }
+            if (scan.Stopped)
+                Log.Write("図形を調べるのを途中でやめた（" + scan.SpentMs + " ms、上限 " + ScanLimitMs + " ms）: 効果はスライドの図形 " + n + " 個中 " + looked
+                    + " 個、書体は（グループの中も数えて）" + w.Units.Count + " 個中 " + fonts + " 個まで、表の升目は " + scan.Cells + " 個");
+        }
+
+        /// <summary>図形の効果と画像になるものを調べて、w に足す。sh は、w に入れたら ScanShapes の終わりに、入れなければここで手放す。</summary>
+        static void LookShape(PowerPoint.Shape sh, Walk w, int depth)
+        {
+            // 隠した図形は、図に入らない
+            try { if (sh.Visible == Office.MsoTriState.msoFalse) { Release(sh); return; } } catch (Exception) { }
             Office.MsoShapeType type = Office.MsoShapeType.msoShapeTypeMixed;
             try { type = sh.Type; } catch (Exception) { }
             if (type == Office.MsoShapeType.msoGroup && depth < 8)
             {
-                PowerPoint.GroupShapes items = null;
-                try { items = sh.GroupItems; } catch (Exception) { }
-                if (items != null)
-                {
-                    int c = items.Count;
-                    for (int i = 1; i <= c; i++)
-                    {
-                        PowerPoint.Shape child = items[i];
-                        try { ScanShape(child, scan, depth + 1); }
-                        finally { Release(child); }
-                    }
-                    Release(items);
-                }
+                try { ForEachItem(sh, w, child => LookShape(child, w, depth + 1)); }
+                finally { Release(sh); }
                 return;
             }
-            string name = "";
-            try { name = sh.Name; } catch (Exception) { }
-            string effect = EffectReason(sh);
-            if (effect.Length > 0) scan.Effects.Add(PdfToEps.ShapeLabel(name, effect));
-            string image = ImageReason(sh, type);
-            ScanFonts(sh, name, scan, ref image);
-            if (image.Length > 0) scan.Images.Add(PdfToEps.ShapeLabel(name, image));
+            Unit u = new Unit();
+            u.Top = w.Top;
+            Part whole = new Part();
+            whole.Sh = sh;
+            u.Parts.Add(whole);
+            w.Units.Add(u);
+            try { u.Name = sh.Name; } catch (Exception) { }
+
+            // ふつうの図形は、表・グラフ・SmartArt ではない
+            bool plain = type == Office.MsoShapeType.msoAutoShape || type == Office.MsoShapeType.msoTextBox || type == Office.MsoShapeType.msoFreeform
+                || type == Office.MsoShapeType.msoLine || type == Office.MsoShapeType.msoPicture;
+            if (!plain)
+            {
+                try { if (sh.HasTable == Office.MsoTriState.msoTrue) { LookTable(sh, u, w); return; } }
+                catch (Exception ex) { Log.Write("表を調べられませんでした: " + ex.Message); }
+            }
+            LookOne(whole, type, true);
+            if (plain) return;
+            try { whole.HasChart = sh.HasChart == Office.MsoTriState.msoTrue; } catch (Exception) { }
+            bool smartArt = false;
+            try { smartArt = sh.HasSmartArt == Office.MsoTriState.msoTrue; } catch (Exception) { }
+            // SmartArt の中の図形には名前がないので、SmartArt の名前で伝える
+            if (smartArt)
+                ForEachItem(sh, w, child =>
+                {
+                    Part p = new Part();
+                    p.Sh = child;
+                    u.Parts.Add(p);
+                    LookOne(p, Office.MsoShapeType.msoShapeTypeMixed, true);
+                });
         }
 
-        /// <summary>図形（表なら、すべての升目）の文字の書体を調べる。埋め込めない書体があれば、image に書き足す。</summary>
-        static void ScanFonts(PowerPoint.Shape sh, string name, ShapeScan scan, ref string image)
+        static void LookTable(PowerPoint.Shape sh, Unit u, Walk w)
         {
-            List<string> weights = new List<string>(), restricted = new List<string>();
+            PowerPoint.Table table = sh.Table;
             try
             {
-                if (sh.HasTable == Office.MsoTriState.msoTrue)
-                {
-                    PowerPoint.Table table = sh.Table;
-                    int rows = table.Rows.Count, cols = table.Columns.Count;
-                    for (int r = 1; r <= rows; r++)
-                        for (int c = 1; c <= cols && scan.TextRuns < MaxTextRuns; c++) ScanFonts(table.Cell(r, c).Shape, scan, weights, restricted);
-                    Release(table);
-                }
-                else ScanFonts(sh, scan, weights, restricted);
+                int rows = table.Rows.Count, cols = table.Columns.Count;
+                for (int r = 1; r <= rows; r++)
+                    for (int c = 1; c <= cols && w.Scan.Cells < MaxTextRuns && !w.TimeUp(); c++, w.Scan.Cells++)
+                    {
+                        PowerPoint.Cell cell = table.Cell(r, c);
+                        Part p = new Part();
+                        try { p.Sh = cell.Shape; }
+                        finally { Release(cell); }
+                        LookOne(p, Office.MsoShapeType.msoShapeTypeMixed, false);
+                        // 何もない升目は、覚えておかない
+                        if (p.HasText || p.F.Effects.Count > 0 || p.F.Images.Count > 0) u.Parts.Add(p);
+                        else Release(p.Sh);
+                    }
             }
-            catch (Exception ex) { Log.Write("書体を調べられませんでした: " + ex.Message); }
-            if (weights.Count > 0) scan.Weights.Add(PdfToEps.ShapeLabel(name, string.Join("・", weights.ToArray())));
-            if (restricted.Count > 0) image += (image.Length > 0 ? "・" : "") + "埋め込みが許されていない書体 " + string.Join("・", restricted.ToArray());
+            finally { Release(table); }
+        }
+
+        static void Report(List<string> to, string name, List<string> reasons)
+        {
+            if (reasons.Count > 0) to.Add(PdfToEps.ShapeLabel(name, string.Join("・", reasons.ToArray())));
+        }
+
+        /// <summary>グループ（入れ子の中身も）と SmartArt の、中の図形を順に渡す。手放すのは、受け取った側。</summary>
+        static void ForEachItem(PowerPoint.Shape sh, Walk w, Action<PowerPoint.Shape> f)
+        {
+            PowerPoint.GroupShapes items = null;
+            try { items = sh.GroupItems; } catch (Exception) { }
+            if (items == null) return;
+            try
+            {
+                int c = items.Count;
+                for (int i = 1; i <= c && !w.TimeUp(); i++) f(items[i]);
+            }
+            finally { Release(items); }
+        }
+
+        /// <summary>1 つの図形か升目の、効果と画像になるものを調べる。outside は、線や影など、升目にないものも見るか。</summary>
+        static void LookOne(Part p, Office.MsoShapeType type, bool outside)
+        {
+            string image = type == Office.MsoShapeType.msoPicture || type == Office.MsoShapeType.msoLinkedPicture ? "写真・画像" : "";
+            PowerPoint.FillFormat fill = null;
+            try
+            {
+                fill = p.Sh.Fill;
+                if (fill.Visible == Office.MsoTriState.msoTrue)
+                {
+                    try { if (fill.Transparency > 0.001f) Add(p.F.Effects, "透明度"); } catch (Exception) { }
+                    if (image.Length == 0)
+                    {
+                        Office.MsoFillType ft = fill.Type;
+                        if (ft == Office.MsoFillType.msoFillGradient) image = "グラデーション";
+                        else if (ft == Office.MsoFillType.msoFillPicture || ft == Office.MsoFillType.msoFillTextured) image = "図の塗り";
+                    }
+                }
+            }
+            catch (Exception) { }
+            finally { Release(fill); }
+            if (outside) ShapeEffect(p.Sh, p.F);
+            LookText(p, ref image);
+            Add(p.F.Images, image);
         }
 
         /// <summary>1 枚で調べる文字の並びの数の上限（文字の飾りがとても細かいスライドで、書き出しを待たせないため）。</summary>
         const int MaxTextRuns = 500;
 
-        static void ScanFonts(PowerPoint.Shape sh, ShapeScan scan, List<string> weights, List<string> restricted)
+        static void ScanFonts(PowerPoint.Shape sh, Walk w, Found found)
         {
-            if (sh.HasTextFrame != Office.MsoTriState.msoTrue || sh.TextFrame.HasText != Office.MsoTriState.msoTrue) return;
-            PowerPoint.TextRange all = sh.TextFrame.TextRange;
-            int n = all.Runs(-1, -1).Count;
-            for (int i = 1; i <= n && scan.TextRuns < MaxTextRuns; i++, scan.TextRuns++)
+            PowerPoint.TextFrame frame = null;
+            PowerPoint.TextRange all = null;
+            PowerPoint.Font f = null;
+            try
             {
-                PowerPoint.TextRange run = all.Runs(i, 1);
-                PowerPoint.Font f = run.Font;
-                bool latin = false, asian = false;
-                foreach (char c in run.Text ?? "") { if (c >= 0x2E80) asian = true; else if (c > ' ') latin = true; }
-                bool bold = f.Bold == Office.MsoTriState.msoTrue;
-                if (latin) CheckFont(f.Name, bold, scan, weights, restricted);
-                if (asian) CheckFont(f.NameFarEast, bold, scan, weights, restricted);
-                Release(f); Release(run);
+                frame = sh.TextFrame;
+                all = frame.TextRange;
+                f = all.Font;
+                // 書式がどこも同じなら、1 回で済む。違う書体が混ざっていると名前が空に、太字が混ざっていると msoTriStateMixed になる
+                string text = all.Text, latin = f.Name, asian = f.NameFarEast;
+                Office.MsoTriState bold = f.Bold;
+                if (!string.IsNullOrEmpty(latin) && !string.IsNullOrEmpty(asian) && (bold == Office.MsoTriState.msoTrue || bold == Office.MsoTriState.msoFalse))
+                {
+                    CheckRun(text, latin, asian, bold, w.Scan, found);
+                    w.Scan.TextRuns++;
+                    return;
+                }
+                PowerPoint.TextRange runs = all.Runs(-1, -1);
+                int n = runs.Count;
+                Release(runs);
+                for (int i = 1; i <= n && w.Scan.TextRuns < MaxTextRuns && !w.TimeUp(); i++, w.Scan.TextRuns++)
+                {
+                    PowerPoint.TextRange run = all.Runs(i, 1);
+                    PowerPoint.Font rf = run.Font;
+                    CheckRun(run.Text, rf.Name, rf.NameFarEast, rf.Bold, w.Scan, found);
+                    Release(rf); Release(run);
+                }
             }
-            Release(all);
+            finally { Release(f); Release(all); Release(frame); }
         }
 
-        static void CheckFont(string face, bool bold, ShapeScan scan, List<string> weights, List<string> restricted)
+        static void CheckRun(string text, string latinFace, string asianFace, Office.MsoTriState bold, ShapeScan scan, Found found)
+        {
+            bool latin = false, asian = false;
+            foreach (char c in text ?? "")
+            {
+                if (char.IsWhiteSpace(c)) continue;
+                if (c >= 0x2E80) asian = true; else if (c > ' ') latin = true;
+                // 自分で作った字などの領域（U+F000 からは記号の書体が使う）。ふつうは、小さな画像になって PDF に入る
+                if (c >= 0xE000 && c < 0xF000) Add(found.Images, "外字");
+            }
+            if (latin) CheckFont(latinFace, bold == Office.MsoTriState.msoTrue, scan, found);
+            if (asian) CheckFont(asianFace, bold == Office.MsoTriState.msoTrue, scan, found);
+        }
+
+        /// <summary>グラフの、題・凡例・軸・ラベルの書体。グラフにない部分は、聞くと例外になるので、1 つずつ受け止める。</summary>
+        static void ScanChartFonts(PowerPoint.Chart chart, Walk w, Found found)
+        {
+            ShapeScan scan = w.Scan;
+            ChartFont(() => chart.ChartArea.Format, scan, found);
+            ChartFont(() => chart.HasTitle ? chart.ChartTitle.Format : null, scan, found);
+            ChartFont(() => chart.HasLegend ? chart.Legend.Format : null, scan, found);
+            foreach (PowerPoint.XlAxisType type in new[] { PowerPoint.XlAxisType.xlCategory, PowerPoint.XlAxisType.xlValue })
+                foreach (PowerPoint.XlAxisGroup group in new[] { PowerPoint.XlAxisGroup.xlPrimary, PowerPoint.XlAxisGroup.xlSecondary })
+                {
+                    PowerPoint.Axis axis = null;
+                    try { axis = chart.Axes(type, group) as PowerPoint.Axis; } catch (Exception) { }
+                    if (axis == null) continue;
+                    // 目盛りの文字は、書体の名前を 1 つしか教えてくれない
+                    try { CheckFont(axis.TickLabels.Font.Name as string, axis.TickLabels.Font.Bold as bool? == true, scan, found); } catch (Exception) { }
+                    ChartFont(() => axis.HasTitle ? axis.AxisTitle.Format : null, scan, found);
+                    Release(axis);
+                }
+            int n = 0;
+            try { n = ((PowerPoint.SeriesCollection)chart.SeriesCollection(Type.Missing)).Count; } catch (Exception) { }
+            for (int i = 1; i <= n && scan.TextRuns < MaxTextRuns && !w.TimeUp(); i++, scan.TextRuns++)
+            {
+                PowerPoint.Series series = null;
+                try { series = chart.SeriesCollection(i) as PowerPoint.Series; } catch (Exception) { }
+                if (series == null) continue;
+                ChartFont(() => series.HasDataLabels ? ((PowerPoint.DataLabels)series.DataLabels(Type.Missing)).Format : null, scan, found);
+                Release(series);
+            }
+            Release(chart);
+        }
+
+        static void ChartFont(Func<PowerPoint.ChartFormat> get, ShapeScan scan, Found found)
+        {
+            try
+            {
+                PowerPoint.ChartFormat format = get();
+                if (format == null) return;
+                Office.Font2 f = format.TextFrame2.TextRange.Font; // 名前が空なら、グラフ全体の書体に従う
+                bool bold = f.Bold == Office.MsoTriState.msoTrue;
+                CheckFont(f.Name, bold, scan, found);
+                CheckFont(f.NameFarEast, bold, scan, found);
+            }
+            catch (Exception) { }
+        }
+
+        static void CheckFont(string face, bool bold, ShapeScan scan, Found found)
         {
             if (string.IsNullOrEmpty(face)) return;
             bool yes;
+            if (!scan.Absent.TryGetValue(face, out yes)) scan.Absent[face] = yes = !FontCheck.IsInstalled(face) && !IsEmbedded(scan, face);
+            if (yes) { Add(found.Missing, face); return; }
             string key = face + (bold ? "|b" : "|");
             if (!scan.WeightLost.TryGetValue(key, out yes)) scan.WeightLost[key] = yes = FontCheck.WeightIsLost(face, bold);
-            if (yes && !weights.Contains(face)) weights.Add(face);
+            if (yes) Add(found.Weights, face);
             if (!scan.Restricted.TryGetValue(face, out yes)) scan.Restricted[face] = yes = FontCheck.IsRestricted(face);
-            if (yes && !restricted.Contains(face)) restricted.Add(face);
+            if (yes) Add(found.Restricted, face);
         }
 
-        static string EffectReason(PowerPoint.Shape sh)
+        /// <summary>
+        /// プレゼンテーションに埋め込まれた書体か（この PC になくても、PowerPoint はそれで描ける）。わからないときは「はい」にして、注意を出さない。
+        /// PowerPoint の答え（Embedded）は、埋め込まれていても「いいえ」のことがあるので（2026-12-26 に確かめた）、ファイルの中も見る。
+        /// </summary>
+        static bool IsEmbedded(ShapeScan scan, string face)
         {
-            List<string> r = new List<string>();
+            if (scan.Owner == null) return false;
             try
             {
-                if ((sh.Fill.Visible == Office.MsoTriState.msoTrue && sh.Fill.Transparency > 0.001f)
-                    || (sh.Line.Visible == Office.MsoTriState.msoTrue && sh.Line.Transparency > 0.001f && sh.Line.Transparency <= 1f))
-                    r.Add("透明度");
-            }
-            catch (Exception) { }
-            try { if (sh.Shadow.Visible == Office.MsoTriState.msoTrue) r.Add("影"); } catch (Exception) { }
-            try { if (sh.Glow.Radius > 0.001f) r.Add("光彩"); } catch (Exception) { }
-            try { if (sh.SoftEdge.Radius > 0.001f) r.Add("ぼかし"); } catch (Exception) { }
-            try { if ((int)sh.Reflection.Type > 0) r.Add("反射"); } catch (Exception) { }
-            try
-            {
-                if (sh.HasTextFrame == Office.MsoTriState.msoTrue && sh.TextFrame2.HasText == Office.MsoTriState.msoTrue)
+                if (scan.Embedded == null)
                 {
-                    Office.Font2 f = sh.TextFrame2.TextRange.Font;
-                    bool text = false;
-                    try { if (f.Fill.Transparency > 0.001f && f.Fill.Transparency <= 1f) text = true; } catch (Exception) { }
-                    try { if (f.Shadow.Visible == Office.MsoTriState.msoTrue) text = true; } catch (Exception) { }
-                    try { if (f.Glow.Radius > 0.001f) text = true; } catch (Exception) { }
-                    if (text) r.Add("文字の効果");
+                    scan.Embedded = new List<string>();
+                    string path = scan.Owner.FullName;
+                    if (File.Exists(path))
+                        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                            if (fs.ReadByte() == 'P') // ふつうの .pptx（ZIP）だけ
+                            {
+                                fs.Position = 0;
+                                using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
+                                {
+                                    ZipArchiveEntry e = zip.GetEntry("ppt/presentation.xml");
+                                    if (e != null) using (StreamReader r = new StreamReader(e.Open())) scan.Embedded.AddRange(FontCheck.EmbeddedFonts(r.ReadToEnd()));
+                                }
+                            }
                 }
+                foreach (string s in scan.Embedded) if (string.Equals(s, face, StringComparison.OrdinalIgnoreCase)) return true;
+
+                PowerPoint.Fonts fonts = scan.Owner.Fonts;
+                int n = fonts.Count;
+                for (int i = 1; i <= n; i++)
+                {
+                    PowerPoint.Font f = fonts[i];
+                    try { if (string.Equals(f.Name, face, StringComparison.OrdinalIgnoreCase)) return f.Embedded == Office.MsoTriState.msoTrue; }
+                    finally { Release(f); }
+                }
+                return false;
             }
-            catch (Exception) { }
-            return string.Join("・", r.ToArray());
+            catch (Exception ex) { Log.Write("埋め込まれた書体を調べられませんでした: " + ex.Message); return true; }
         }
 
-        static string ImageReason(PowerPoint.Shape sh, Office.MsoShapeType type)
+        static void ShapeEffect(PowerPoint.Shape sh, Found found)
         {
-            if (type == Office.MsoShapeType.msoPicture || type == Office.MsoShapeType.msoLinkedPicture) return "写真・画像";
+            List<string> r = found.Effects;
+            PowerPoint.LineFormat line = null;
             try
             {
-                if (sh.Fill.Visible == Office.MsoTriState.msoTrue)
-                {
-                    Office.MsoFillType ft = sh.Fill.Type;
-                    if (ft == Office.MsoFillType.msoFillGradient) return "グラデーション";
-                    if (ft == Office.MsoFillType.msoFillPicture || ft == Office.MsoFillType.msoFillTextured) return "図の塗り";
-                }
+                line = sh.Line;
+                if (line.Visible == Office.MsoTriState.msoTrue) { float t = line.Transparency; if (t > 0.001f && t <= 1f) Add(r, "透明度"); }
             }
             catch (Exception) { }
+            finally { Release(line); }
+            try { if (sh.Shadow.Visible == Office.MsoTriState.msoTrue) Add(r, "影"); } catch (Exception) { }
+            try { if (sh.Glow.Radius > 0.001f) Add(r, "光彩"); } catch (Exception) { }
+            try { if (sh.SoftEdge.Radius > 0.001f) Add(r, "ぼかし"); } catch (Exception) { }
+            try { if ((int)sh.Reflection.Type > 0) Add(r, "反射"); } catch (Exception) { }
+            try { if (sh.ThreeD.Visible == Office.MsoTriState.msoTrue) Add(r, "立体"); } catch (Exception) { }
+        }
+
+        /// <summary>
+        /// 文字の効果と、画像になる塗り。文字があるかどうかは p.HasText に残す。image は、画像になる理由（もう決まっていれば、そのまま）。
+        /// 文字の全体に 1 回で聞き、一部の文字だけ書式が違っていてわからないときだけ、書式の切れ目ごとに聞き直す。
+        /// </summary>
+        static void LookText(Part p, ref string image)
+        {
+            PowerPoint.TextFrame2 frame = null;
+            Office.TextRange2 all = null;
+            Office.Font2 font = null;
             try
             {
-                if (sh.HasTextFrame == Office.MsoTriState.msoTrue && sh.TextFrame2.HasText == Office.MsoTriState.msoTrue)
+                if (p.Sh.HasTextFrame != Office.MsoTriState.msoTrue) return;
+                frame = p.Sh.TextFrame2;
+                if (frame.HasText != Office.MsoTriState.msoTrue) return;
+                p.HasText = true;
+                all = frame.TextRange;
+                font = all.Font;
+                bool fill = image.Length == 0;
+                // どれも、当たれば 1、当たらなければ 0、わからなければ -1
+                int effect = HasEffect(font), gradient = 0, picture = 0;
+                if (fill) TextFill(font, ref gradient, ref picture);
+                if (effect < 0 || gradient < 0 || picture < 0)
                 {
-                    Office.MsoFillType ft = sh.TextFrame2.TextRange.Font.Fill.Type;
-                    if (ft == Office.MsoFillType.msoFillGradient) return "文字のグラデーション";
-                    if (ft == Office.MsoFillType.msoFillPicture || ft == Office.MsoFillType.msoFillTextured) return "文字の図の塗り";
+                    Office.TextRange2 runs = all.get_Runs(-1, -1);
+                    int n = Math.Min(runs.Count, MaxTextRuns);
+                    Release(runs);
+                    for (int i = 1; i <= n && (effect < 0 || gradient < 0); i++)
+                    {
+                        Office.TextRange2 run = all.get_Runs(i, 1);
+                        Office.Font2 rf = null;
+                        try
+                        {
+                            rf = run.Font;
+                            if (effect < 0 && HasEffect(rf) > 0) effect = 1;
+                            if (gradient < 0 || picture < 0)
+                            {
+                                int g = 0, t = 0;
+                                TextFill(rf, ref g, ref t);
+                                if (g > 0) gradient = 1;
+                                if (t > 0) picture = 1;
+                            }
+                        }
+                        finally { Release(rf); Release(run); }
+                    }
                 }
+                if (effect > 0) Add(p.F.Effects, "文字の効果");
+                if (gradient > 0) image = "文字のグラデーション";
+                else if (picture > 0) image = "文字の図の塗り";
+                if (frame.ThreeD.Visible == Office.MsoTriState.msoTrue) Add(p.F.Effects, "文字の立体");
             }
             catch (Exception) { }
-            return "";
+            finally { Release(font); Release(all); Release(frame); }
+        }
+
+        static int HasEffect(Office.Font2 f)
+        {
+            bool mixed = false;
+            // 塗りのない文字（輪郭だけの字）は、透明度が 1 になっている。効果ではない
+            try { Office.FillFormat x = f.Fill; if (See(x.Visible, x.Transparency, ref mixed)) return 1; } catch (Exception) { }
+            try { Office.LineFormat x = f.Line; if (See(x.Visible, x.Transparency, ref mixed)) return 1; } catch (Exception) { }
+            try { if (See(Office.MsoTriState.msoTrue, f.Glow.Radius, ref mixed)) return 1; } catch (Exception) { }
+            try { if (See(Office.MsoTriState.msoTrue, (int)f.Reflection.Type, ref mixed)) return 1; } catch (Exception) { }
+            try { if (See(f.Shadow.Visible, 1, ref mixed)) return 1; } catch (Exception) { }
+            return mixed ? -1 : 0;
+        }
+
+        // 一部の文字だけ違うときは、表示が msoTriStateMixed、値が負（-2 か、とても大きな負の数）になる
+        static bool See(Office.MsoTriState visible, float value, ref bool mixed)
+        {
+            if (visible == Office.MsoTriState.msoFalse) return false;
+            if (visible == Office.MsoTriState.msoTriStateMixed || value < 0) { mixed = true; return false; }
+            return value > 0.001f;
+        }
+
+        /// <summary>文字の塗りが、グラデーションか、図・テクスチャか（わからなければ、両方 -1）。</summary>
+        static void TextFill(Office.Font2 f, ref int gradient, ref int picture)
+        {
+            try
+            {
+                Office.FillFormat x = f.Fill;
+                if (x.Visible == Office.MsoTriState.msoFalse) return;
+                Office.MsoFillType t = x.Type;
+                if (t == Office.MsoFillType.msoFillMixed) gradient = picture = -1;
+                else if (t == Office.MsoFillType.msoFillGradient) gradient = 1;
+                else if (t == Office.MsoFillType.msoFillPicture || t == Office.MsoFillType.msoFillTextured) picture = 1;
+            }
+            catch (Exception) { }
         }
 
         public static void Release(object o)
@@ -656,6 +1015,7 @@ namespace PptxEps.AddIn
                 if (scan.Effects.Count > 0) Log.Write("効果のある図形: " + string.Join(" ", scan.Effects.ToArray()));
                 if (scan.Images.Count > 0) Log.Write("画像になる図形: " + string.Join(" ", scan.Images.ToArray()));
                 if (scan.Weights.Count > 0) Log.Write("太さが変わる図形: " + string.Join(" ", scan.Weights.ToArray()));
+                if (scan.Missing.Count > 0) Log.Write("この PC にない書体の図形: " + string.Join(" ", scan.Missing.ToArray()));
 
                 ConvertOptions o = new ConvertOptions();
                 o.Mode = mode;
@@ -665,9 +1025,11 @@ namespace PptxEps.AddIn
                 o.EffectShapes.AddRange(scan.Effects);
                 o.ImageShapes.AddRange(scan.Images);
                 o.WeightShapes.AddRange(scan.Weights);
+                o.MissingShapes.AddRange(scan.Missing);
+                o.ScanStopped = scan.Stopped;
                 Func<CancellationToken, ConvertResult> work = ct => PdfToEps.Convert(pdf, o, ct, prepared);
                 ConvertResult r = runner != null ? runner(work) : work(CancellationToken.None);
-                FileUtil.WriteAtomically(dest, r.Eps);
+                FileUtil.SaveEps(dest, r.Eps);
                 Log.Write("書き出した: " + dest + " 外枠 " + r.FrameInt.ToIntegerString() + " (" + mode + ", 余白 " + marginMm + " mm)");
                 return r;
             }

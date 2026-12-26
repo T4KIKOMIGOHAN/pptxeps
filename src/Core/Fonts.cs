@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace PptxEps.Core
 {
@@ -50,6 +52,35 @@ namespace PptxEps.Core
             return sb.ToString();
         }
 
+        // Windows は、入っていない Helvetica を Arial で描く。PDF には、中身を入れずに Helvetica という名前だけが入る（2026-12-26 に確かめた）
+        static readonly string[] Helvetica =
+        {
+            "Helvetica,BoldItalic", "Arial-BoldItalicMT", "Helvetica,Italic", "Arial-ItalicMT", "Helvetica,Bold", "Arial-BoldMT", "Helvetica", "ArialMT"
+        };
+
+        /// <summary>
+        /// 中身の入っていない Helvetica を、画面と同じ Arial の名前にする（長さは変えない。変えるものがなければ、同じ配列を返す）。
+        /// Helvetica という名前は、上の対応表に書いても、Ghostscript が自分の持つ似た書体（Nimbus Sans）を先に使うため。
+        /// 中身が入っていれば、名前の前に「BCDEEE+」が付くので、当たらない。
+        /// </summary>
+        public static byte[] RenameHelvetica(byte[] pdf)
+        {
+            byte[] result = null;
+            foreach (string key in new[] { "/BaseFont/", "/FontName/" })
+                for (int i = PdfStencil.Find(pdf, key + "Helvetica", 0); i >= 0; i = PdfStencil.Find(pdf, key + "Helvetica", i + 1))
+                    for (int k = 0; k < Helvetica.Length; k += 2)
+                    {
+                        string from = key + Helvetica[k];
+                        int end = i + from.Length;
+                        if (PdfStencil.Find(pdf, from, i, Math.Min(pdf.Length, end)) != i || end >= pdf.Length) continue;
+                        if ("/> \r\n[<(".IndexOf((char)pdf[end]) < 0) continue; // 「Helvetica-Light」などの続き
+                        if (result == null) result = (byte[])pdf.Clone();
+                        PdfStencil.Put(result, i + key.Length, Helvetica[k + 1].PadRight(Helvetica[k].Length));
+                        break;
+                    }
+            return result ?? pdf;
+        }
+
         internal static void Write(string dir)
         {
             File.WriteAllText(Path.Combine(dir, FileName), Text(Folder), Encoding.ASCII);
@@ -79,6 +110,85 @@ namespace PptxEps.Core
         public static bool IsRestricted(string face)
         {
             return With(face, false, false, dc => { byte[] os2 = Table(dc, "OS/2"); return os2 != null && os2.Length >= 10 && IsRestrictedType(os2[8] << 8 | os2[9]); });
+        }
+
+        /// <summary>
+        /// この PC にある書体か。ない書体は、PowerPoint が黙って別の書体で描く。
+        /// 「見つからない」と言い切れるときだけ false にする（あるのに注意を出しても、利用者には直しようがないため）。
+        /// </summary>
+        public static bool IsInstalled(string face)
+        {
+            if (string.IsNullOrEmpty(face)) return true;
+            if (face[0] == '@') face = face.Substring(1); // 縦書き用の名前
+            if (face.Length == 0 || face[0] == '+') return true; // 「+mn-ea」などは、テーマの書体を指す印
+            // 前の Windows での名前「UD デジタル 教科書体 N-R」は、もう Windows にはないが、PowerPoint は今の「…N」で描く（2026-12-26 に確かめた）
+            if (face.StartsWith("UD デジタル 教科書体 ", StringComparison.Ordinal) && (face.EndsWith("-R", StringComparison.Ordinal) || face.EndsWith("-B", StringComparison.Ordinal)))
+                face = face.Substring(0, face.Length - 2);
+            try { return InGdi(face) || InDirectWrite(face) || InCloudFonts(face); }
+            catch (Exception ex) { Log.Write("書体の有無を調べられませんでした: " + ex.GetType().Name + ": " + ex.Message); return true; }
+        }
+
+        static bool InGdi(string face)
+        {
+            if (face.Length > 31) return false; // GDI の書体の名前の上限
+            IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+            if (dc == IntPtr.Zero) return true;
+            try
+            {
+                byte[] lf = new byte[92]; // LOGFONTW。名前は 28 バイト目から
+                lf[23] = 1; // DEFAULT_CHARSET
+                Encoding.Unicode.GetBytes(face, 0, face.Length, lf, 28);
+                bool found = false;
+                EnumFontProc f = (a, b, c, d) => { found = true; return 0; };
+                EnumFontFamiliesExW(dc, lf, f, IntPtr.Zero, 0);
+                GC.KeepAlive(f);
+                return found;
+            }
+            finally { DeleteDC(dc); }
+        }
+
+        /// <summary>GDI で見つからない名前を、DirectWrite にも聞く（ほかの表示の言語での名前も持っているため）。</summary>
+        static bool InDirectWrite(string face)
+        {
+            Guid iid = typeof(IDWriteFactory).GUID;
+            object o = null;
+            IDWriteFontCollection c = null;
+            try
+            {
+                if (DWriteCreateFactory(0, ref iid, out o) != 0 || o == null) return false;
+                if (((IDWriteFactory)o).GetSystemFontCollection(out c, false) != 0 || c == null) return false;
+                uint index;
+                bool exists;
+                return c.FindFamilyName(face, out index, out exists) == 0 && exists;
+            }
+            finally
+            {
+                if (c != null) Marshal.ReleaseComObject(c);
+                if (o != null) Marshal.ReleaseComObject(o);
+            }
+        }
+
+        /// <summary>Office が、使うときに取ってくる書体（Windows には入らないが、PowerPoint では使える）。書体の名前のフォルダに入る。</summary>
+        static bool InCloudFonts(string face)
+        {
+            if (face.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || face.Trim('.', ' ').Length == 0) return false;
+            string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "FontCache");
+            if (!Directory.Exists(cache)) return false;
+            foreach (string version in Directory.GetDirectories(cache))
+            {
+                string dir = Path.Combine(version, "CloudFonts", face);
+                if (Directory.Exists(dir) && Directory.GetFiles(dir).Length > 0) return true;
+            }
+            return false;
+        }
+
+        /// <summary>プレゼンテーションの中身（ppt/presentation.xml）から、埋め込まれた書体の名前を読む。</summary>
+        public static List<string> EmbeddedFonts(string xml)
+        {
+            List<string> names = new List<string>();
+            foreach (Match m in Regex.Matches(xml, "<p:embeddedFont>\\s*<p:font [^>]*?typeface=\"([^\"]*)\""))
+                names.Add(m.Groups[1].Value.Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&amp;", "&"));
+            return names;
         }
 
         /// <summary>下の 4 ビットが 2 だけなら「埋め込み禁止」。ほかの印もあれば、ゆるいほうに従う決まり。</summary>
@@ -139,5 +249,22 @@ namespace PptxEps.Core
         static extern IntPtr CreateFontW(int h, int w, int esc, int ori, int weight, uint it, uint ul, uint so, uint cs, uint op, uint cp, uint q, uint pf, string face);
         [DllImport("gdi32.dll")] static extern uint GetFontData(IntPtr dc, uint table, uint offset, byte[] buf, uint n);
         [DllImport("gdi32.dll")] static extern bool GetTextMetricsW(IntPtr dc, byte[] tm);
+        delegate int EnumFontProc(IntPtr logFont, IntPtr metrics, uint type, IntPtr param);
+        [DllImport("gdi32.dll")] static extern int EnumFontFamiliesExW(IntPtr dc, byte[] logFont, EnumFontProc f, IntPtr param, uint flags);
+        [DllImport("dwrite.dll")] static extern int DWriteCreateFactory(int type, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object factory);
+
+        [ComImport, Guid("b859ee5a-d838-4b5b-a2e8-1adc7d93db48"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDWriteFactory
+        {
+            [PreserveSig] int GetSystemFontCollection(out IDWriteFontCollection c, [MarshalAs(UnmanagedType.Bool)] bool checkForUpdates);
+        }
+
+        [ComImport, Guid("a84cee02-3eea-4eee-a827-87c1a02a0fcc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDWriteFontCollection
+        {
+            [PreserveSig] uint GetFontFamilyCount();
+            [PreserveSig] int GetFontFamily(uint index, out IntPtr family);
+            [PreserveSig] int FindFamilyName([MarshalAs(UnmanagedType.LPWStr)] string name, out uint index, [MarshalAs(UnmanagedType.Bool)] out bool exists);
+        }
     }
 }

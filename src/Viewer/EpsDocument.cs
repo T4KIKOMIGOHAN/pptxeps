@@ -53,8 +53,8 @@ namespace PptxEps.Viewer
             d.LastWriteUtc = fi.LastWriteTimeUtc;
             d.Length = fi.Length;
 
-            bool dos;
-            d.Ps = EpsFile.ReadPostScript(path, out dos);
+            bool dos, bom;
+            d.Ps = EpsFile.ReadPostScript(path, out dos, out bom);
             d.Info = EpsFile.Parse(d.Ps);
             d.HasFrame = d.Info.HasBoundingBox || d.Info.HasHiResBoundingBox;
             if (d.HasFrame) d.Frame = d.Info.FrameBox;
@@ -116,6 +116,7 @@ namespace PptxEps.Viewer
 
             d.Region = RegionOf(d);
 
+            if (bom) d.Warnings.Add("先頭に BOM（UTF-8 の印）が付いています。このままでは LaTeX（dvipdfmx など）で貼れません。文字コードを「BOM なし」にして保存し直してください。");
             if (!d.HasFrame)
                 d.Warnings.Add("外枠（%%BoundingBox）がありません。EPS として正しくないため、LaTeX で貼れません。");
             else if (!d.Info.HasEpsfMarker)

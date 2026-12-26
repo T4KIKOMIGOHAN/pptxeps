@@ -1,10 +1,10 @@
 ﻿# インストーラの試験：入れる、入れ直す、外す、SlideEps からの移行、途中の失敗と強制終了。
-# 使い方: build.ps1 -Tests のあとで  tests\test_setup.ps1 [-Work 作業用のフォルダ] [-NewSetup もっと新しい版の Setup]
-param([string]$Work, [string]$NewSetup)
+# 使い方: build.ps1 -Tests のあとで  tests\test_setup.ps1 [-Work 作業用のフォルダ] [-NewSetup もっと新しい版の Setup] [-Out 組み立ての出力先]
+param([string]$Work, [string]$NewSetup, [string]$Out)
 . (Join-Path $PSScriptRoot 'setup_lib.ps1')
 if (-not $Work) { $Work = Join-Path $PSScriptRoot 'work\setup' }
 $ver = [IO.File]::ReadAllText("$repo\version.txt").Trim()
-$setup = "$repo\out\dist\pptXeps-Setup-$ver.exe"
+$setup = "$Out\dist\pptXeps-Setup-$ver.exe"
 $oldClsid = '{6C1B2E4A-7F3D-4B8E-9A51-2D7E0C93F4A1}'
 
 # ほかのソフトの登録（変えてはいけないもの）
@@ -233,7 +233,7 @@ try {
     Check (-not $src.GetMethod('Allowed', $static).Invoke($null, @([Uri]$env:PPTXEPS_TEST_VCURL))) '環境変数を付けても、試験用の場所は断る'
     Clear-Fault
     # 自動更新は、取りに行く処理そのものを持っていない
-    Check ($null -eq [Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$repo\out\pptXepsUpdate.exe")).GetType('PptxEps.Setup.VcRedist')) '更新の exe に、取りに行く処理が入っている'
+    Check ($null -eq [Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$Out\pptXepsUpdate.exe")).GetType('PptxEps.Setup.VcRedist')) '更新の exe に、取りに行く処理が入っている'
 
     if ($NewSetup) {
         $newVer = [regex]::Match($NewSetup, '(\d+\.\d+\.\d+)\.exe$').Groups[1].Value

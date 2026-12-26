@@ -13,9 +13,6 @@ namespace PptxEps.Setup
     /// </summary>
     static class Program
     {
-        /// <summary>Microsoft の部品を入れて、Windows の再起動が要ると言われたか。</summary>
-        static bool restart;
-
         [STAThread]
         static int Main(string[] args)
         {
@@ -25,15 +22,14 @@ namespace PptxEps.Setup
             try
             {
                 Cli.Init(args);
-                if (quiet) { Install(); return ExitCodes.Ok; }
+                if (quiet) { Install((v, s) => { }); return ExitCodes.Ok; }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (StepForm f = new StepForm(AppInfo.DisplayName + " " + AppInfo.Version + " を入れる"))
+                using (WizardForm f = new WizardForm(AppInfo.DisplayName + " " + AppInfo.Version + " セットアップ"))
                 {
-                    int code = ExitCodes.Cancelled;
-                    Start(f, c => code = c);
+                    Pages pages = new Pages(f);
                     Application.Run(f);
-                    return code;
+                    return pages.Code;
                 }
             }
             catch (Exception ex)
@@ -46,70 +42,12 @@ namespace PptxEps.Setup
             }
         }
 
-        static void Start(StepForm f, Action<int> result)
-        {
-            bool old = SlideEpsMigration.NeedsWork();
-            Version cur = InstallCore.CurrentVersion();
-            f.Page(cur == null ? AppInfo.DisplayName + " を入れます" : AppInfo.DisplayName + " を入れ直します",
-                "PowerPoint のスライドを EPS で書き出すアドインと、EPS を見るビューアです。\n\n"
-                + "・この PC の、あなたのアカウントにだけ入ります（管理者の権限は要りません）。\n"
-                + "・新しい版が出ると、自動で更新します（リボンの「EPS」タブで止められます）。\n"
-                + (old ? "・前の版の SlideEps は、設定を引き継いで、pptXeps に置き換えます。\n" : "")
-                + "\nPowerPoint を開いていたら、先に保存して閉じてください。",
-                "入れる", () => Work(f, old, result), "やめる", f.Close);
-        }
+        internal static Payload OpenPayload() { return new Payload(Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip")); }
 
-        static void Work(StepForm f, bool old, Action<int> result)
+        /// <summary>入れる（画面のスレッドでも、裏のスレッドでもよい）。progress は InstallCore.Install を参照。</summary>
+        internal static void Install(Action<double, string> progress)
         {
-            f.Work("入れています…", Install, ex =>
-            {
-                if (ex == null)
-                {
-                    result(ExitCodes.Ok);
-                    f.Page("入りました", "PowerPoint を開くと、リボンに「EPS」タブが出ます。\n\n"
-                        + "EPS ファイルをダブルクリックでビューアに開くには、EPS ファイルを右クリック →「プログラムから開く」→「別のプログラムを選択」→"
-                        + "「" + AppInfo.DisplayName + " ビューア」を選び、「常に使う」を押してください。"
-                        + RestartNote() + (old && SlideEpsMigration.NeedsWork() ? "\n\n前の版の SlideEps の片付けが残りました。次に PowerPoint を開いたときに、自動でやり直します。" : ""),
-                        "閉じる", f.Close, null, null);
-                    return;
-                }
-                SetupException se = ex as SetupException;
-                int code = se == null ? ExitCodes.Failed : se.Code;
-                result(code);
-                if (code == ExitCodes.Busy) f.Page("先に閉じてください", ex.Message, "再試行", () => Work(f, old, result), "中止", f.Close);
-                else if (code == ExitCodes.NoVcRuntime) AskVcRuntime(f, old, ex.Message, result);
-                else f.Page("入れられませんでした", ex.Message + "\n\n" + InstallCore.StateAfterFailure(ex) + "\n記録: " + Log.FilePath + RestartNote(), null, null, "閉じる", f.Close);
-            });
-        }
-
-        static string RestartNote() { return restart ? "\n\nMicrosoft の部品を入れ終えるために、都合のよいときに Windows を再起動してください。" : ""; }
-
-        /// <summary>Microsoft の部品がないとき。「はい」のときだけ取りに行き、「いいえ」なら自分で入れるための案内を出す。</summary>
-        static void AskVcRuntime(StepForm f, bool old, string guide, Action<int> result)
-        {
-            f.Page("先に入れるものがあります",
-                "Microsoft の部品（Visual C++ ランタイム）が入っていません。Microsoft の公式の場所から取って入れますか？ 管理者の確認が 1 回出ます。\n\n"
-                + "取ったファイルは、Microsoft の署名を確かめてから実行します。\n"
-                + "この部品には Microsoft の使用条件があります。「はい」を押すと、使用条件の画面を出さずに入れます。\n「いいえ」を押すと、自分で入れるための案内を出します。",
-                "はい", () => f.Work("Microsoft の部品を入れています…", () => { if (VcRedist.Install()) restart = true; }, ex =>
-                {
-                    if (ex == null) { Work(f, old, result); return; }
-                    if (!(ex is SetupException)) Log.Error("Visual C++ ランタイム", ex);
-                    GuideVcRuntime(f, old, ex.Message + "\n\n" + VcRuntime.Guide, result);
-                }),
-                "いいえ", () => GuideVcRuntime(f, old, guide, result));
-        }
-
-        static void GuideVcRuntime(StepForm f, bool old, string text, Action<int> result)
-        {
-            f.Page("先に入れるものがあります", text, "再試行", () => Work(f, old, result), "中止", f.Close);
-            f.ShowLink("Microsoft の公式の場所から取る（vc_redist.x64.exe）", VcRuntime.Url);
-        }
-
-        static void Install()
-        {
-            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
-            using (Payload p = new Payload(s))
+            using (Payload p = OpenPayload())
             {
                 InstallCore.CheckRequirements(p.TotalSize);
                 CheckBusy();
@@ -120,8 +58,9 @@ namespace PptxEps.Setup
                     CheckBusy();
                     Version cur = InstallCore.CurrentVersion(), mine = VersionText.Parse(p.Manifest.Version);
                     if (cur != null && cur > mine && File.Exists(Path.Combine(InstallCore.CurrentDir(), Registered.AddInDll)))
-                        throw new SetupException(ExitCodes.NewerInstalled, "もっと新しい版（" + cur + "）が入っています。この版（" + mine + "）に戻すときは、先に Windows の「設定」→「アプリ」で " + AppInfo.DisplayName + " を外してください。");
-                    InstallCore.Install(p, false);
+                        throw new SetupException(ExitCodes.NewerInstalled, "もっと新しい版（" + cur + "）が入っています。この版（" + mine + "）に戻すときは、先に Windows の「設定」→「アプリ」で " + AppInfo.DisplayName + " をアンインストールしてください。");
+                    InstallCore.Install(p, false, progress);
+                    progress(0.97, "仕上げています…");
                     SlideEpsMigration.Run(); // 失敗しても、新しい版は使える。次の起動でやり直す
                 }
             }

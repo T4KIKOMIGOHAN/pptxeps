@@ -9,7 +9,7 @@ using PptxEps.Core;
 namespace PptxEps.Tests
 {
     /// <summary>共通部品の試験。使い方: CoreTests.exe [PDF のあるフォルダ]</summary>
-    static class Program
+    static partial class Program
     {
         static int failed, passed;
         static readonly Encoding L1 = Encoding.GetEncoding(28591);
@@ -56,6 +56,8 @@ namespace PptxEps.Tests
                 TestPdfBackgroundReal();
                 TestFonts();
                 TestJapanese();
+                TestEnvironments(); // EnvTests.cs
+                JapaneseTextTests.Run(Check);
                 if (args.Length > 0) TestConvert(args[0]);
             }
             catch (Exception ex)

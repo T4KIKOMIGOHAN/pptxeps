@@ -37,11 +37,14 @@ namespace PptxEps.Core
         public bool Cancelled;
         public bool Ok { get { return !TimedOut && !Cancelled && ExitCode == 0; } }
 
+        /// <summary>-q を付けないときに、いつも出る名乗りの行（誤りの文を読みにくくするので除く）。</summary>
+        static readonly Regex Banner = new Regex(@"^(GPL Ghostscript [\d.]+ \(\d{4}-\d\d-\d\d\)|Copyright \(C\) .* Artifex .*|This software is supplied under .*|see the file COPYING .*)\n", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+
         public string Describe()
         {
             if (TimedOut) return "Ghostscript が時間内に終わりませんでした。";
             if (Cancelled) return "取り消しました。";
-            string msg = (StdErr + "\n" + StdOut).Trim();
+            string msg = Banner.Replace((StdErr + "\n" + StdOut).Replace("\r\n", "\n"), "").Trim();
             // 長いエラーは最後のほうだけ
             if (msg.Length > 1500) msg = "…" + msg.Substring(msg.Length - 1500);
             string why = VcRuntime.Missing().Count > 0 ? VcRuntime.Guide + "\n\n" : "";
@@ -81,6 +84,11 @@ namespace PptxEps.Core
             // 実行ファイルと同じフォルダの dll を使う。決めておかないと、それが壊れているときに、レジストリに書いてある別の Ghostscript の
             // dll を黙って使う（壊れていることに、自己試験でも気づけない）
             env["GS_DLL"] = Path.Combine(binDir, "gsdll64.dll");
+            // Ghostscript が自分で作る一時ファイルも、作業フォルダ（いつも ASCII の「.」で表せる）に置かせる。
+            // Ghostscript は %TEMP% を Windows の文字コード（日本語の PC なら CP932）で読むので、利用者名にそこにない字
+            // （日本語の PC の é や 𠮷、英語の PC の日本語など）があると、一時ファイルを開けず、変換がすべて失敗した（2026-12-26 に確かめた）。
+            // 途中で止めたときに、%TEMP% に残りがたまるのも防げる
+            env["TEMP"] = env["TMP"] = env["TMPDIR"] = ".";
         }
         /// <summary>
         /// Windows のコマンドラインの決まり（CommandLineToArgvW）どおりに 1 つの引数を囲む。

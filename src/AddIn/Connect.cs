@@ -375,12 +375,14 @@ namespace PptxEps.AddIn
             }
             catch (UnauthorizedAccessException ex)
             {
-                Ui.Error(owner, "保存先に書き込めませんでした（書き込みの権限がありません）。\n" + ex.Message);
+                // 保存先のことは ExportException で来る。ここに来るのは、作業用のファイル
+                Log.Error("OnExport", ex);
+                Ui.Error(owner, "作業用のファイルに書き込めませんでした（書き込みの権限がありません）。\n" + ex.Message + "\n\n詳しい記録: " + Log.FilePath);
             }
             catch (IOException ex)
             {
                 Log.Error("OnExport", ex);
-                Ui.Error(owner, "保存できませんでした。同じ名前のファイルがほかのソフトで開かれていると、上書きできません。\n" + ex.Message);
+                Ui.Error(owner, "作業用のファイルを読み書きできませんでした。ディスクの空きを確かめてから、もう一度書き出してください。\n" + ex.Message + "\n\n詳しい記録: " + Log.FilePath);
             }
             catch (Exception ex)
             {
@@ -468,8 +470,7 @@ namespace PptxEps.AddIn
                     if (string.IsNullOrEmpty(dir)) dir = Settings.LastFolder;
                     if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
                     d.InitialDirectory = dir;
-                    string baseName = SafeFileName(string.IsNullOrEmpty(t.PresentationName) ? "figure" : t.PresentationName);
-                    d.FileName = baseName + "_" + t.SlideIndex + ".eps";
+                    d.FileName = FileUtil.DefaultEpsName(t.PresentationName, t.SlideIndex, dir);
                 }
 
                 if (d.ShowDialog(owner) != DialogResult.OK) return null;
@@ -482,12 +483,6 @@ namespace PptxEps.AddIn
                 }
                 return p;
             }
-        }
-
-        static string SafeFileName(string s)
-        {
-            foreach (char c in Path.GetInvalidFileNameChars()) s = s.Replace(c, '_');
-            return s.Trim();
         }
 
         public void OnViewer(Office.IRibbonControl control)

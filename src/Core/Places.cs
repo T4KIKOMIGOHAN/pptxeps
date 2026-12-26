@@ -46,7 +46,13 @@ namespace PptxEps.Core
         /// <summary>%LOCALAPPDATA%</summary>
         public static string LocalAppData
         {
-            get { return Redirected ? Var(RootVar) : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); }
+            get
+            {
+                string d = Redirected ? Var(RootVar) : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                // フォルダがないと空が返る。そのままつなぐと、今の作業フォルダの中に作ってしまう
+                if (string.IsNullOrEmpty(d)) throw new IOException("利用者のデータのフォルダ（%LOCALAPPDATA%）が見つかりません。");
+                return d;
+            }
         }
 
         /// <summary>HKCU の下のキーの名前（path は Software\… の形）。</summary>

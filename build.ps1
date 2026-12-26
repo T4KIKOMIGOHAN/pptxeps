@@ -124,7 +124,7 @@ $u = $setupBase + @('/out:"' + (Join-Path $Out 'pptXepsUpdate.exe') + '"') + @($
 Invoke-Csc $u 'Update'
 $l = $setupBase + @('/out:"' + (Join-Path $launcher 'pptXepsViewer.exe') + '"') + $shared + (Get-Sources 'src\Launcher') + (Get-Info 'Launcher' 'pptXeps ビューア' -net472)
 Invoke-Csc $l 'Launcher'
-$n = $setupBase + @('/out:"' + (Join-Path $launcher 'pptXepsUninstall.exe') + '"') + $shared + (Get-Sources 'src\UninstallApp') + (Get-Info 'Uninstall' 'pptXeps を外す' -net472)
+$n = $setupBase + @('/out:"' + (Join-Path $launcher 'pptXepsUninstall.exe') + '"') + $shared + (Get-Sources 'src\UninstallApp') + (Get-Info 'Uninstall' 'pptXeps のアンインストーラ' -net472)
 Invoke-Csc $n 'Uninstall'
 
 # 4) ライセンスの文

@@ -60,12 +60,40 @@ namespace PptxEps.Core
         /// <summary>ファイルを読み、PostScript の部分だけを返す（DOS 形式ならプレビューを除く）。</summary>
         public static byte[] ReadPostScript(string path, out bool isDosBinary)
         {
+            bool bom;
+            return ReadPostScript(path, out isDosBinary, out bom);
+        }
+
+        /// <summary>hasBom は、先頭に UTF-8 の BOM が付いていたか（付いていると、LaTeX の道具では描けない）。</summary>
+        public static byte[] ReadPostScript(string path, out bool isDosBinary, out bool hasBom)
+        {
             FileInfo fi = new FileInfo(path);
             if (!fi.Exists) throw new FileNotFoundException("ファイルが見つかりません。", path);
             if (fi.Length == 0) throw new EpsFormatException("ファイルが空です。");
             if (fi.Length > MaxFileBytes) throw new EpsFormatException("ファイルが大きすぎます（" + MaxFileMB + " MB 超）。");
             byte[] all = ReadAllBytesShared(path);
-            return ExtractPostScript(all, out isDosBinary);
+            return SkipLead(ExtractPostScript(all, out isDosBinary), out hasBom);
+        }
+
+        /// <summary>
+        /// 「%!」の前に付いたものを除く：UTF-8 の BOM、空行、プリンタのドライバが付ける Ctrl+D と、プリンタへの指示（PJL）。
+        /// 「%!」が見つからなければ、そのまま返す（PostScript でないことは Parse が知らせる）。
+        /// </summary>
+        internal static byte[] SkipLead(byte[] ps, out bool hasBom)
+        {
+            int i = 0;
+            hasBom = ps.Length >= 3 && ps[0] == 0xEF && ps[1] == 0xBB && ps[2] == 0xBF;
+            if (hasBom) i = 3;
+            while (i < ps.Length && (ps[i] == 4 || ps[i] == ' ' || ps[i] == '\t' || ps[i] == '\r' || ps[i] == '\n')) i++;
+            if (i < ps.Length && ps[i] == 0x1B)
+            {
+                int at = Latin1.GetString(ps, i, Math.Min(ps.Length - i, 4096)).IndexOf("\n%!", StringComparison.Ordinal);
+                if (at >= 0) i += at + 1;
+            }
+            if (i == 0 || i + 1 >= ps.Length || ps[i] != '%' || ps[i + 1] != '!') return ps;
+            byte[] r = new byte[ps.Length - i];
+            Buffer.BlockCopy(ps, i, r, 0, r.Length);
+            return r;
         }
 
         /// <summary>ほかのプログラムが書き込み中・開いている途中でも読めるように共有モードで読む。</summary>
@@ -152,10 +180,9 @@ namespace PptxEps.Core
                 string t = lines[k].Text;
                 if (k == 0) { header.Add(lines[k]); continue; }
                 if (t.StartsWith("%%EndComments", StringComparison.Ordinal)) { header.Add(lines[k]); break; }
-                // DSC では、% で始まらない行か %! 以外の %% でない行が来たら見出しは終わり
-                if (t.Length == 0) { header.Add(lines[k]); continue; }
-                if (!t.StartsWith("%", StringComparison.Ordinal)) break;
-                if (!t.StartsWith("%%", StringComparison.Ordinal) && !t.StartsWith("%!", StringComparison.Ordinal)) break;
+                // DSC の決まりでは「% 」だけの注釈で見出しは終わるが、LaTeX（graphicx、dvipdfmx）も Ghostscript も、注釈のあとの外枠を読む。
+                // 合わせないと、貼れる EPS を「外枠がないので貼れない」と言ってしまう（2026-12-26 に確かめた）
+                if (t.Length > 0 && t[0] != '%') break;
                 header.Add(lines[k]);
             }
             return header;

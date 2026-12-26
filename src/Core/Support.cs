@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -158,7 +159,12 @@ namespace PptxEps.Core
 
         public static string FilePath
         {
-            get { return Path.Combine(AppInfo.DataDir, "log.txt"); }
+            get
+            {
+                // 誤りを知らせる文の中でも使うので、フォルダを作れないときも例外を出さない
+                try { return Path.Combine(AppInfo.DataDir, "log.txt"); }
+                catch (Exception) { return @"%LOCALAPPDATA%\" + AppInfo.Id + @"\log.txt（このフォルダを作れないため、記録はありません）"; }
+            }
         }
 
         public static void Write(string message)
@@ -220,7 +226,11 @@ namespace PptxEps.Core
         static int spareCleaned;
 
         /// <summary>ふだんの場所に作れないときだけ使う。</summary>
-        static string SparePlace { get { return System.IO.Path.Combine(System.IO.Path.GetTempPath(), AppInfo.Id); } }
+        static string SparePlace
+        {
+            // %TEMP% の値がおかしい PC でも、ふだんの場所が使えるなら動くように、ここでは失敗させない
+            get { try { return System.IO.Path.Combine(System.IO.Path.GetTempPath(), AppInfo.Id); } catch (Exception) { return null; } }
+        }
 
         public TempDir(string prefix) : this(prefix, LocalPlace(), SparePlace)
         {
@@ -257,7 +267,8 @@ namespace PptxEps.Core
                     Log.Write("一時フォルダをここには作れない: " + root + ": " + ex.Message);
                 }
             }
-            throw new IOException("作業用の一時フォルダを作れませんでした。" + (last == null ? "" : "\n" + last.Message), last);
+            throw new IOException("作業用の一時フォルダを作れませんでした。ディスクの空きと、次の場所に書き込めるかを確かめてください。\n"
+                + string.Join("\n", Array.FindAll(places, x => !string.IsNullOrEmpty(x))) + (last == null ? "" : "\n（" + last.Message + "）"), last);
         }
 
         public string File(string name) { return System.IO.Path.Combine(Path, name); }
@@ -314,14 +325,59 @@ namespace PptxEps.Core
             return false;
         }
 
+        /// <summary>Windows のふつうの API で使えるパスの長さ（終わりの印を除く）。</summary>
+        const int MaxPathChars = 259;
+
+        /// <summary>EPS を保存する。失敗したら、次に何をすればよいかを書いた ExportException にする。</summary>
+        public static void SaveEps(string dest, byte[] data)
+        {
+            try { WriteAtomically(dest, data); }
+            catch (Exception ex)
+            {
+                if (!(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException || ex is System.Security.SecurityException)) throw;
+                Log.Error("保存 " + dest, ex);
+                throw new ExportException(SaveTrouble(dest, ex) + "\n\n保存先: " + dest, ex);
+            }
+        }
+
+        /// <summary>保存できなかった理由と、直し方。Windows や .NET の文は、英語のことも、理由と合わないこともあるので、わかるものは自分の文にする。</summary>
+        internal static string SaveTrouble(string dest, Exception ex)
+        {
+            const string head = "保存できませんでした。";
+            if (ex is PathTooLongException || dest.Length > MaxPathChars && !dest.StartsWith(@"\\?\", StringComparison.Ordinal))
+                return head + "保存先のパスが長すぎます（" + dest.Length + " 文字。Windows の上限は " + MaxPathChars + " 文字）。浅いフォルダを選ぶか、ファイル名を短くしてください。";
+            if (ex is DirectoryNotFoundException)
+                return head + "保存先のフォルダが見つかりません。ネットワークや USB のドライブなら、つながっているかを確かめてください。";
+            if (Directory.Exists(dest)) return head + "同じ名前のフォルダがあります。別の名前にしてください。";
+            if (ex is UnauthorizedAccessException)
+                return head + (IsReadOnly(dest) ? "同じ名前のファイルが「読み取り専用」になっています。ファイルのプロパティで「読み取り専用」を外すか、別の名前にしてください。"
+                    : "このフォルダに書き込む権限がありません。「ドキュメント」など、ほかのフォルダを選んでください。");
+            if (ex is IOException)
+                switch (System.Runtime.InteropServices.Marshal.GetHRForException(ex) & 0xFFFF)
+                {
+                    case 32: case 33: return head + "同じ名前のファイルを、ほかのソフトが開いています。そのソフトで閉じるか、別の名前にしてください。";
+                    case 39: case 112: return head + "保存先のディスクがいっぱいです。空きを作るか、ほかの場所を選んでください。";
+                    case 19: return head + "保存先のドライブは、書き込み禁止になっています。ほかの場所を選んでください。";
+                }
+            else return head + "ファイル名かフォルダに、使えない文字が入っています。別の名前にしてください。\n（" + ex.Message + "）";
+            return head + "もう一度試すか、ほかの場所を選んでください。\n（" + ex.Message + "）";
+        }
+
+        static bool IsReadOnly(string path)
+        {
+            try { return File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0; } catch (Exception) { return false; }
+        }
+
         /// <summary>
         /// 一時ファイルに書いてから置き換える。途中で失敗しても、前のファイルが半端に壊れない。
         /// </summary>
         public static void WriteAtomically(string dest, byte[] data)
         {
-            string dir = Path.GetDirectoryName(Path.GetFullPath(dest));
+            string full = Path.GetFullPath(dest), dir = Path.GetDirectoryName(full), name = Path.GetFileName(full);
+            if (string.IsNullOrEmpty(dir) || name.Length == 0) throw new ArgumentException("ファイルの名前がありません: " + dest);
             if (!Directory.Exists(dir)) throw new DirectoryNotFoundException("保存先のフォルダがありません: " + dir);
-            string tmp = Path.Combine(dir, "." + Path.GetFileName(dest) + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
+            if (Directory.Exists(full)) throw new IOException("同じ名前のフォルダがあります: " + full);
+            string tmp = Path.Combine(dir, SideName(dir, name));
             try
             {
                 using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -329,27 +385,11 @@ namespace PptxEps.Core
                     fs.Write(data, 0, data.Length);
                     fs.Flush(true);
                 }
-                if (File.Exists(dest))
+                for (int i = 0; ; i++)
                 {
-                    try
-                    {
-                        File.Replace(tmp, dest, null, true);
-                    }
-                    catch (IOException)
-                    {
-                        // Google ドライブなど、置き換えに対応しない場所では、消してから移す
-                        File.Delete(dest);
-                        File.Move(tmp, dest);
-                    }
-                    catch (PlatformNotSupportedException)
-                    {
-                        File.Delete(dest);
-                        File.Move(tmp, dest);
-                    }
-                }
-                else
-                {
-                    File.Move(tmp, dest);
+                    try { Put(tmp, full); break; }
+                    // 同期のソフトやウイルス対策ソフトが一瞬だけ開いていることや、同じ名前にもう 1 つ書き出していることがあるので、少し待ってやり直す
+                    catch (IOException) { if (i >= 3 || !File.Exists(tmp)) throw; Thread.Sleep(100); }
                 }
             }
             catch (Exception)
@@ -359,23 +399,92 @@ namespace PptxEps.Core
             }
         }
 
-        /// <summary>LaTeX で問題になりやすいファイル名か（空白や ASCII 以外の文字）。</summary>
+        static void Put(string tmp, string dest)
+        {
+            if (!File.Exists(dest)) { File.Move(tmp, dest); return; }
+            try { File.Replace(tmp, dest, null, true); return; }
+            catch (IOException ex) { Log.Write("置き換えられないので、入れ替える: " + ex.Message); }
+            catch (PlatformNotSupportedException) { }
+            Swap(tmp, dest);
+        }
+
+        /// <summary>
+        /// 置き換え（File.Replace）に対応しない場所（Google ドライブなど）で使う。前のファイルをよけてから移し、
+        /// 移せなければ元に戻す（先に消すと、移せなかったときに、前のファイルも新しいファイルもなくなる）。
+        /// </summary>
+        internal static void Swap(string tmp, string dest)
+        {
+            string old = null;
+            if (File.Exists(dest))
+            {
+                string dir = Path.GetDirectoryName(dest);
+                old = Path.Combine(dir, SideName(dir, Path.GetFileName(dest)));
+                File.Move(dest, old);
+            }
+            try { File.Move(tmp, dest); }
+            catch (Exception)
+            {
+                if (old != null)
+                {
+                    try { File.Move(old, dest); }
+                    catch (IOException)
+                    {
+                        // よけている間に、別の書き出しが同じ名前で保存し終えたなら、前のファイルはもう要らない
+                        if (File.Exists(dest)) DeleteOld(old); else throw;
+                    }
+                }
+                throw;
+            }
+            if (old != null) DeleteOld(old);
+        }
+
+        static void DeleteOld(string old)
+        {
+            try { File.Delete(old); } catch (Exception ex) { Log.Write("前のファイルを消せない: " + old + ": " + ex.Message); }
+        }
+
+        /// <summary>
+        /// 同じフォルダに作る一時ファイルの名前。もとの名前に足す形にすると、保存先は上限に収まるのに一時ファイルだけがはみ出すので、
+        /// 短い決まった長さにして、それでも入らなければ、もとの名前と同じ長さまで縮める。
+        /// </summary>
+        static string SideName(string dir, string name)
+        {
+            string id = Guid.NewGuid().ToString("N");
+            string n = "." + id.Substring(0, 8) + ".tmp";
+            return dir.Length + 1 + n.Length <= MaxPathChars ? n : "." + id.Substring(0, Math.Max(4, Math.Min(12, name.Length - 1)));
+        }
+
+        static readonly Regex PresentationExt = new Regex(@"\.(pptx|pptm|ppt|ppsx|ppsm|pps|potx|potm|pot|odp|xml)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        /// <summary>プレゼンテーションの名前から拡張子を取る。「図 ver1.2」の「.2」のような、拡張子でないものは残す。</summary>
+        public static string WithoutPresentationExt(string name) { return PresentationExt.Replace(name ?? "", ""); }
+
+        /// <summary>保存先の画面に、はじめに出す名前。使えない文字を _ に替え、パスの上限に入るように縮める。</summary>
+        public static string DefaultEpsName(string presentation, int slideIndex, string dir)
+        {
+            string s = presentation ?? "", tail = "_" + slideIndex.ToString(CultureInfo.InvariantCulture) + ".eps";
+            foreach (char c in Path.GetInvalidFileNameChars()) s = s.Replace(c, '_');
+            s = s.Trim();
+            int max = Math.Max(8, Math.Min(100, MaxPathChars - (dir ?? "").Length - 1 - tail.Length));
+            if (s.Length > max) s = Names.Cut(s, max).TrimEnd(); // 2 つで 1 字の文字（𠮷など）や、濁点・異体字の印の手前で割らない
+            return (s.Length == 0 ? "figure" : s) + tail;
+        }
+
+        /// <summary>LaTeX で問題になりやすいファイル名か（空白、記号、ASCII 以外の文字、大文字の拡張子）。</summary>
         public static string LatexNameWarning(string path)
         {
             string name = Path.GetFileName(path);
-            bool space = name.IndexOf(' ') >= 0 || name.IndexOf('　') >= 0;
-            bool nonAscii = false;
-            foreach (char c in name) if (c > 126) { nonAscii = true; break; }
-            bool special = name.IndexOfAny(new[] { '#', '%', '&', '$', '~', '^', '{', '}' }) >= 0;
-            int dots = 0; foreach (char c in name) if (c == '.') dots++;
-            if (!space && !nonAscii && !special && dots <= 1) return null;
-            StringBuilder sb = new StringBuilder("ファイル名に");
-            if (space) sb.Append("「空白」");
-            if (nonAscii) sb.Append("「日本語などの全角文字」");
-            if (special) sb.Append("「# % & $ ~ ^ { } のような記号」");
-            if (dots > 1) sb.Append("「2 つ以上の .」");
-            sb.Append("が入っています。LaTeX の \\includegraphics で読めないことがあります。英数字と - _ だけの名前が安全です。");
-            return sb.ToString();
+            List<string> has = new List<string>();
+            if (name.IndexOf(' ') >= 0 || name.IndexOf('　') >= 0) has.Add("「空白」");
+            foreach (char c in name) if (c > 126 && c != '　') { has.Add("「日本語など、英数字でない文字」"); break; }
+            // ' は、uplatex は通っても dvipdfmx で止まる（2026-12-26 に確かめた）
+            if (name.IndexOfAny(new[] { '#', '%', '&', '$', '~', '^', '{', '}', '\'', '`' }) >= 0) has.Add("「# % & $ ~ ^ { } ' ` のような記号」");
+            if (name.IndexOf('.') != name.LastIndexOf('.')) has.Add("「2 つ以上の .」");
+            string ext = Path.GetExtension(name);
+            if (has.Count == 0 && ext == ext.ToLowerInvariant()) return null;
+            string s = has.Count == 0 ? "" : "ファイル名に" + string.Join("", has.ToArray()) + "が入っています。";
+            if (ext != ext.ToLowerInvariant()) s += "拡張子が大文字（" + ext + "）です。";
+            return s + "LaTeX の \\includegraphics で読めないことがあります。英数字と - _ だけの名前と、小文字の .eps が安全です。";
         }
     }
 }

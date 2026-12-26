@@ -2,6 +2,8 @@
 # 本物の環境（%LOCALAPPDATA%\Programs、HKCU の登録）には触らない。
 $ErrorActionPreference = 'Stop'
 $script:repo = Split-Path -Parent $PSScriptRoot
+# 試すものは、ふだんは out。呼ぶ側が -Out で、ほかの出力先（build.ps1 -Out）に替えられる
+if (-not $script:Out) { $script:Out = Join-Path $script:repo 'out' }
 $script:ng = 0; $script:okCount = 0
 function Check($cond, [string]$what) { if ($cond) { $script:okCount++ } else { $script:ng++; Write-Host "NG: $what" } }
 
@@ -81,6 +83,27 @@ function Compare-State([string]$a, [string]$b, [string]$what) {
     if ($a -ne $b) { Compare-Object ($a -split "`n") ($b -split "`n") | Select-Object -First 12 | ForEach-Object { Write-Host "    $($_.SideIndicator) $($_.InputObject)" } }
 }
 
+# 画面の部品を読む準備（UI Automation）。PowerShell から直に使い始めると、ボタンや文の種類を見分ける部品の読み込みに失敗して、
+# どれも Pane になることがある（呼び出し元をたどる所で、PowerShell の作る関数に当たるため）。C# の別のスレッドから、先に読み込んでおく
+function Initialize-Uia {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes -TypeDefinition @"
+using System; using System.Reflection; using System.Threading; using System.Windows.Automation;
+public static class UiaStart {
+  public static string Run() {
+    string error = null;
+    Thread t = new Thread(() => { try {
+      AssemblyName n = typeof(AutomationElement).Assembly.GetName(); n.Name = "UIAutomationClientsideProviders";
+      ClientSettings.RegisterClientSideProviderAssembly(n);
+    } catch (Exception ex) { error = ex.ToString(); } });
+    t.Start(); t.Join(); return error;
+  }
+}
+"@
+    $e = [UiaStart]::Run()
+    if ($e) { throw "UI Automation の準備に失敗: $e" }
+}
+
 function Start-Exe([string]$exe, [string[]]$a) {
     $psi = New-Object Diagnostics.ProcessStartInfo($exe, ($a -join ' '))
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -113,7 +136,7 @@ function Test-Works([string]$ver, [string]$what, [switch]$quick) {
     $left = @(Get-ChildItem -LiteralPath $script:app, (Join-Path $script:app 'versions') -Force | Where-Object { $_.Name -like '.*' })
     Check ($left.Count -eq 0) "${what}：途中のものが残っている: $($left.Name)"
     foreach ($b in 'x64', 'x86') {
-        $o = & "$script:repo\out\ccw\CcwTest-$b.exe" empty; $rc = $LASTEXITCODE
+        $o = & "$script:Out\ccw\CcwTest-$b.exe" empty; $rc = $LASTEXITCODE
         Check ($rc -eq 0 -and ($o -join "`n").Contains($dll)) "${what}：COM（$b）: $($o -join ' / ')"
         if ($quick) { return }
     }

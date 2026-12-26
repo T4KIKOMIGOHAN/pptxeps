@@ -1,9 +1,9 @@
 ﻿# 自動更新と、Setup が Microsoft の部品を取って入れる流れの試験。この PC の中（127.0.0.1）に試験サーバーを立て、
 # 試験用の鍵で署名した更新を取らせる。外へは通信しない。Microsoft のインストーラは実行せず、実行のかわりに記録だけをする組み立てを使う。
 # Setup の画面が何度か出る（試験がボタンを押すので、触らない）。
-# 使い方: build.ps1 -Tests のあとで  tests\test_update.ps1 -Work <リポジトリの外のフォルダ>
+# 使い方: build.ps1 -Tests のあとで  tests\test_update.ps1 -Work <リポジトリの外のフォルダ> [-Out 組み立ての出力先]
 #   試験用の組み立て（1.0.0、1.0.1、1.0.2）と鍵は、Work の中に作る。-Reuse なら、前に作ったものを使う
-param([Parameter(Mandatory = $true)][string]$Work, [switch]$Reuse)
+param([Parameter(Mandatory = $true)][string]$Work, [switch]$Reuse, [string]$Out)
 . (Join-Path $PSScriptRoot 'setup_lib.ps1')
 $ErrorActionPreference = 'Stop'
 $Work = [IO.Path]::GetFullPath($Work)
@@ -106,7 +106,7 @@ function New-Zip([string]$v, [scriptblock]$edit, [bool]$list = $true, [string]$l
 }
 
 # ===== Setup の画面を動かす =====
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Initialize-Uia
 function Get-Elements($w, [string]$type) {
     $c = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::$type)
     @($w.FindAll('Descendants', $c))
@@ -118,22 +118,30 @@ function Open-Setup {
     if (-not (Wait-Until { $script:win = [Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', $c); $script:win })) { $p.Kill(); throw 'Setup の画面が出ない' }
     $p
 }
-function Get-PageText { ((Get-Elements $script:win 'Text') | ForEach-Object { $_.Current.Name }) -join "`n" }
+# ページが替わる途中で読むと、もうない部品に当たることがあるので、それは飛ばす
+function Get-PageText { (@(try { Get-Elements $script:win 'Text' } catch { }) | ForEach-Object { try { $_.Current.Name } catch { } }) -join "`n" }
 # ボタンが出るのを待って押す
 function Press([string]$name, [string]$what) {
     $script:button = $null
-    $ok = Wait-Until { $script:button = Get-Elements $script:win 'Button' | Where-Object { $_.Current.Name -eq $name -and $_.Current.IsEnabled } | Select-Object -First 1; $script:button } 90
+    $ok = Wait-Until { $script:button = Get-Elements $script:win 'Button' | Where-Object { try { $_.Current.Name -eq $name -and $_.Current.IsEnabled } catch { $false } } | Select-Object -First 1; $script:button } 90
     Check $ok "${what}：ボタン「$name」が出ない"
     if ($ok) { $script:button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
 }
 function Test-Page([string]$text, [string]$what) { Check (Wait-Until { (Get-PageText).Contains($text) } 90) "${what}：画面に「$text」が出ない: $(Get-PageText)" }
+# 最初のページから「インストール」までを進む
+function Step-ToInstall([string]$what) { Press '次へ(N) >' $what; Test-Page 'AGPL' $what; Press '次へ(N) >' $what; Press 'インストール(I)' $what }
+# 完了のページでは、PowerPoint を開くチェックを外す。途中のページの「キャンセル」では、中止してよいかの確認に「はい」と答える
 function Close-Setup($p, [string]$button, [int]$code, [string]$what) {
+    if ($button -eq '完了(F)') {
+        foreach ($c in Get-Elements $script:win 'CheckBox') { $c.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle(); Check ($c.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq 'Off') "${what}：チェックが外れない" }
+    }
     Press $button $what
+    if ($button -eq 'キャンセル') { Test-Page '中止しますか' $what; Press 'はい(Y)' $what }
     if (-not $p.WaitForExit(20000)) { $p.Kill(); Check $false "${what}：Setup が終わらない" } else { Check ($p.ExitCode -eq $code) "${what}：終了コード $($p.ExitCode)" }
     $tmp = Join-Path $place 'pptxeps\tmp'
     Check (-not [IO.Directory]::Exists($tmp) -or [IO.Directory]::GetFileSystemEntries($tmp).Length -eq 0) "${what}：取ったファイルが残った"
 }
-$question = 'Microsoft の部品（Visual C++ ランタイム）が入っていません。Microsoft の公式の場所から取って入れますか？ 管理者の確認が 1 回出ます。'
+$question = 'Microsoft の部品（Visual C++ ランタイム）がありません。Microsoft の公式の場所からダウンロードして、インストールしますか？ 管理者の確認が 1 回出ます。'
 # Microsoft の部品がない、新しい場所。$run は、実行のかわりの記録が返す終了コード
 function New-VcPlace([string]$name, [string]$run) {
     New-Place $name
@@ -154,11 +162,11 @@ try {
 
     New-VcPlace 'vcyes' '0'
     $server.Files['/vc'].Redirect = '/real/vc'; $server.Files['/real/vc'] = New-Reply $msExe
-    $ps += $p = Open-Setup; Press '入れる' 'はい'; Test-Page $question 'はい'
+    $ps += $p = Open-Setup; Step-ToInstall 'はい'; Test-Page $question 'はい'
     Check ($server.Requests.Count -eq 0) '聞く前には取りに行かない'
-    Press 'はい' 'はい'; Test-Page '入りました' 'はい'
+    Press 'はい(Y)' 'はい'; Test-Page 'セットアップの完了' 'はい'
     Check (-not (Get-PageText).Contains('再起動')) '終了コード 0 なら、再起動の話はしない'
-    Close-Setup $p '閉じる' 0 'はい'
+    Close-Setup $p '完了(F)' 0 'はい'
     Test-Works '1.0.0' 'はい' -quick
     $run = @("$(Get-VcRun)" -split '\|')
     Check ($run.Count -eq 4 -and $run[1] -eq '/install /quiet /norestart' -and $run[2] -eq $msSha) "取ったものを、決まった引数で 1 回だけ実行する: $run"
@@ -169,19 +177,19 @@ try {
     foreach ($w in $env:USERNAME, $env:COMPUTERNAME, 'Cookie', 'Referer') { Check ($req.IndexOf($w, [StringComparison]::OrdinalIgnoreCase) -lt 0) '余計なことを送らない（Microsoft の部品）' }
 
     New-VcPlace 'vcrestart' '3010'
-    $ps += $p = Open-Setup; Press '入れる' '3010'; Press 'はい' '3010'; Test-Page '入りました' '3010'
+    $ps += $p = Open-Setup; Step-ToInstall '3010'; Press 'はい(Y)' '3010'; Test-Page 'セットアップの完了' '3010'
     Check ((Get-PageText).Contains('Windows を再起動してください')) '3010：最後に、再起動が要ることを伝える'
-    Close-Setup $p '閉じる' 0 '3010'
+    Close-Setup $p '完了(F)' 0 '3010'
     Test-Works '1.0.0' '3010' -quick
 
     # 入れられなかったとき：理由と案内が出て、何も変わらない
     foreach ($c in @('1223', '管理者の確認が取り消された'), @('1603', '終了コード 1603'), @('0:still', '部品が見つかりません'), @('3010:still', '再起動してから')) {
         New-VcPlace 'vcfail' $c[0]; $before = Get-State; $what = "実行 $($c[0])"
-        $ps += $p = Open-Setup; Press '入れる' $what; Press 'はい' $what; Test-Page $c[1] $what
+        $ps += $p = Open-Setup; Step-ToInstall $what; Press 'はい(Y)' $what; Test-Page $c[1] $what
         Check ((Get-PageText).Contains('https://aka.ms/vs/17/release/vc_redist.x64.exe')) "${what}：案内に戻る"
-        Press '再試行' $what; Test-Page $question "${what}：再試行"
-        Press 'いいえ' $what
-        Close-Setup $p '中止' 4 $what
+        Press '再試行(R)' $what; Test-Page $question "${what}：再試行"
+        Press 'いいえ(N)' $what
+        Close-Setup $p 'キャンセル' 4 $what
         Check (@("$(Get-VcRun)" -split "`n").Count -eq 1) "${what}：実行は 1 回だけ"
         [IO.File]::Delete((Join-Path $place 'vcrun.txt'))
         Compare-State $before (Get-State) $what
@@ -193,7 +201,7 @@ try {
     $oids = New-Object Security.Cryptography.OidCollection; [void]$oids.Add((New-Object Security.Cryptography.Oid('1.3.6.1.5.5.7.3.3')))
     $cr.CertificateExtensions.Add((New-Object Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($oids, $false)))
     $cert = $cr.CreateSelfSigned([DateTimeOffset]::Now.AddDays(-1), [DateTimeOffset]::Now.AddDays(1))
-    $fake = Join-Path $Work 'fake.exe'; [IO.File]::Copy("$repo\out\CoreTests.exe", $fake, $true)
+    $fake = Join-Path $Work 'fake.exe'; [IO.File]::Copy("$Out\CoreTests.exe", $fake, $true)
     [void](Set-AuthenticodeSignature -LiteralPath $fake -Certificate $cert -HashAlgorithm SHA256)
     Check ((Get-AuthenticodeSignature -LiteralPath $fake).SignerCertificate.Subject -match 'O=Microsoft Corporation') 'にせの署名を作れた'
     $fakeExe = [IO.File]::ReadAllBytes($fake); [IO.File]::Delete($fake); $cert.Dispose(); $rsa.Dispose()
@@ -204,7 +212,7 @@ try {
     New-VcPlace 'vcrefuse' '0'; $before = Get-State
     $cases = @(
         @('1 バイトの改ざん', $noSign, { $server.Files['/vc'].Body = $bad }),
-        @('署名なし', $noSign, { $server.Files['/vc'].Body = [IO.File]::ReadAllBytes("$repo\out\CoreTests.exe") }),
+        @('署名なし', $noSign, { $server.Files['/vc'].Body = [IO.File]::ReadAllBytes("$Out\CoreTests.exe") }),
         @('にせの Microsoft', $noSign, { $server.Files['/vc'].Body = $fakeExe }),
         @('別のページ', $noSign, { $server.Files['/vc'].Body = [Text.Encoding]::ASCII.GetBytes('<html></html>') }),
         @('途中で切れる', $noGet, { $server.Files['/vc'].CutAt = 50000 }),
@@ -215,21 +223,21 @@ try {
         @('ない', $noGet, { $server.Files.Clear() }),
         @('ほかの場所への転送', $noGet, { $server.Files['/vc'].Redirect = "http://localhost:$($server.Port)/other" }),
         @('終わらない転送', $noGet, { $server.Files['/vc'].Redirect = '/vc' }))
-    $ps += $p = Open-Setup; Press '入れる' '受け付けない'
+    $ps += $p = Open-Setup; Step-ToInstall '受け付けない'
     foreach ($c in $cases) {
         $server.Files.Clear(); $server.Requests.Clear(); $server.Files['/vc'] = New-Reply $msExe
         & $c[2]
-        Press 'はい' $c[0]; Test-Page $c[1] $c[0]
+        Press 'はい(Y)' $c[0]; Test-Page $c[1] $c[0]
         Check ($server.Requests.Count -ge 1 -and @($server.Requests | Where-Object { $_ -match '/other' }).Count -eq 0) "$($c[0])：取りに行った先"
         Check ($null -eq (Get-VcRun)) "$($c[0])：実行しない"
         $tmp = Join-Path $place 'pptxeps\tmp'
         Check ([IO.Directory]::GetFileSystemEntries($tmp).Length -eq 0) "$($c[0])：取ったものを消す"
-        Press '再試行' $c[0]
+        Press '再試行(R)' $c[0]
     }
     Test-Page $question '受け付けない'; $server.Requests.Clear()
-    Press 'いいえ' 'いいえ'; Test-Page '（足りないもの：' 'いいえ'
+    Press 'いいえ(N)' 'いいえ'; Test-Page '（足りないもの：' 'いいえ'
     Check ((Get-PageText).Contains('から取って入れてから') -and $server.Requests.Count -eq 0) 'いいえ：これまでと同じ案内で、通信しない'
-    Close-Setup $p '中止' 4 'いいえ'
+    Close-Setup $p 'キャンセル' 4 'いいえ'
     Compare-State $before (Get-State) '受け付けないものと「いいえ」'
 
     New-VcPlace 'vcquiet' '0'; $before = Get-State
@@ -359,8 +367,8 @@ try {
         Check ((Invoke-Update) -ne 0) "${f}：強制終了した"
         $env:PPTXEPS_TEST_KILL = $null
         $now = if ('com64', 'assoc', 'uninstallkey', 'shortcut', 'addin' -contains $f) { '1.0.1' } else { '1.0.0' }
-        $o = & "$repo\out\ccw\CcwTest-x64.exe" empty; Check ($LASTEXITCODE -eq 0 -and ($o -join '').Contains("versions\$now\")) "${f}：強制終了のすぐあとも、アドインは $now で動く: $o"
-        $o = & "$repo\out\ccw\CcwTest-x86.exe" empty; Check ($LASTEXITCODE -eq 0) "${f}：32 ビット版でも動く: $o"
+        $o = & "$Out\ccw\CcwTest-x64.exe" empty; Check ($LASTEXITCODE -eq 0 -and ($o -join '').Contains("versions\$now\")) "${f}：強制終了のすぐあとも、アドインは $now で動く: $o"
+        $o = & "$Out\ccw\CcwTest-x86.exe" empty; Check ($LASTEXITCODE -eq 0) "${f}：32 ビット版でも動く: $o"
         Check ((Invoke-Update $now) -eq 0) "${f}：次の起動"
         Set-Reg $set 'LastUpdateCheck' ''
         Check ((Invoke-Update $now) -eq 0) "${f}：その次の起動"
@@ -372,8 +380,8 @@ try {
     $env:PPTXEPS_TEST_KILL = 'com32'
     Check ((Invoke-Update) -ne 0) '強制終了した'
     $env:PPTXEPS_TEST_KILL = $null
-    $o = & "$repo\out\ccw\CcwTest-x86.exe" empty; Check ($LASTEXITCODE -eq 0 -and ($o -join '').Contains('versions\1.0.1\')) "32 ビット版の Office では 1.0.1 が動く: $o"
-    $o = & "$repo\out\ccw\CcwTest-x64.exe" empty; Check ($LASTEXITCODE -eq 0 -and ($o -join '').Contains('versions\1.0.0\')) "64 ビット版の Office では 1.0.0 が動く: $o"
+    $o = & "$Out\ccw\CcwTest-x86.exe" empty; Check ($LASTEXITCODE -eq 0 -and ($o -join '').Contains('versions\1.0.1\')) "32 ビット版の Office では 1.0.1 が動く: $o"
+    $o = & "$Out\ccw\CcwTest-x64.exe" empty; Check ($LASTEXITCODE -eq 0 -and ($o -join '').Contains('versions\1.0.0\')) "64 ビット版の Office では 1.0.0 が動く: $o"
     $server.Requests.Clear(); Set-Reg $set 'AutoUpdate' '0'
     Check ((Invoke-Update '1.0.1') -eq 0) '次の起動（1.0.1 の更新）'
     Test-Works '1.0.1' '両方の登録がそろう'

@@ -108,7 +108,7 @@ namespace PptxEps.Setup
 
         static SetupException Bad(string what) { return new SetupException(ExitCodes.Failed, "配布物が壊れています（" + what + "）。ダウンロードし直してください。"); }
 
-        static long CopyLimited(Stream i, Stream o, long max, HashAlgorithm h)
+        static long CopyLimited(Stream i, Stream o, long max, HashAlgorithm h, Action<int> wrote = null)
         {
             byte[] buf = new byte[81920];
             long total = 0;
@@ -119,16 +119,19 @@ namespace PptxEps.Setup
                 if (total > max) throw Bad("書いてある大きさより大きい");
                 o.Write(buf, 0, n);
                 if (h != null) h.TransformBlock(buf, 0, n, null, 0);
+                if (wrote != null) wrote(n);
             }
             return total;
         }
 
-        /// <summary>dir（まだない）に展開する。1 つずつ sha256 を確かめ、ディスクに書き終わるまで待つ。</summary>
-        public void Extract(string dir)
+        /// <summary>dir（まだない）に展開する。1 つずつ sha256 を確かめ、ディスクに書き終わるまで待つ。written には、そこまでに書いた大きさを知らせる。</summary>
+        public void Extract(string dir, Action<long> written = null)
         {
             if (Directory.Exists(dir)) throw new IOException("展開先がもうある: " + dir);
             Directory.CreateDirectory(dir);
             int done = 0;
+            long total = 0;
+            Action<int> wrote = n => { total += n; if (written != null) written(total); };
             try
             {
                 foreach (KeyValuePair<string, string> f in Manifest.Files)
@@ -138,7 +141,7 @@ namespace PptxEps.Setup
                     using (SHA256 h = SHA256.Create())
                     using (FileStream o = new FileStream(p, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
-                        using (Stream i = entries[f.Key].Open()) CopyLimited(i, o, entries[f.Key].Length, h);
+                        using (Stream i = entries[f.Key].Open()) CopyLimited(i, o, entries[f.Key].Length, h, wrote);
                         o.Flush(true);
                         if (Hash.Finish(h) != f.Value) throw Bad("sha256 が違う: " + f.Key);
                     }
@@ -152,6 +155,23 @@ namespace PptxEps.Setup
                 o.Write(b, 0, b.Length);
                 o.Flush(true);
             }
+        }
+
+        /// <summary>中の小さな文のファイルを読む（インストーラの画面に出すライセンス）。</summary>
+        public string ReadText(string name)
+        {
+            const int max = 256 * 1024;
+            try
+            {
+                using (MemoryStream m = new MemoryStream())
+                {
+                    if (!entries.ContainsKey(name)) throw Bad("入っていない: " + name);
+                    using (Stream i = entries[name].Open()) CopyLimited(i, m, max, null);
+                    if (Hash.Hex(m.ToArray()) != Manifest.Files[name]) throw Bad("sha256 が違う: " + name);
+                    return new UTF8Encoding(false).GetString(m.ToArray()).TrimStart('\uFEFF');
+                }
+            }
+            catch (InvalidDataException ex) { throw Bad(ex.Message); }
         }
 
         public void Dispose() { zip.Dispose(); }

@@ -31,7 +31,7 @@ namespace PptxEps.Setup
                     if (quiet) { Remove(a.Contains("/removedata")); return ExitCodes.Ok; }
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
-                    using (StepForm f = new StepForm(AppInfo.DisplayName + " を外す"))
+                    using (WizardForm f = new WizardForm(AppInfo.DisplayName + " アンインストール"))
                     {
                         int code = ExitCodes.Cancelled;
                         Start(f, c => code = c);
@@ -76,23 +76,39 @@ namespace PptxEps.Setup
             try { using (Process p = Process.GetProcessById(id)) p.WaitForExit(10000); } catch (Exception) { } // もう終わっている
         }
 
-        static void Start(StepForm f, Action<int> result)
+        const string FinishText = "完了(&F)", CancelText = "キャンセル";
+
+        static void Start(WizardForm f, Action<int> result)
         {
-            f.Page(AppInfo.DisplayName + " を外します", "PowerPoint の「EPS」タブと、EPS ビューアを、この PC から外します。\nこれまでに書き出した EPS ファイルは、そのまま残ります。\n\nPowerPoint を開いていたら、先に保存して閉じてください。",
-                "外す", () => Work(f, f.Check.Checked, result), "やめる", f.Close);
-            f.Check.Text = "設定と記録も消す";
-            f.Check.Visible = true;
+            WizardPage p = f.Inner(AppInfo.DisplayName + " をアンインストールします", "PowerPoint の「EPS」タブと、EPS ビューアを、この PC から削除します。");
+            p.Text("これまでに書き出した EPS ファイルは、そのまま残ります。", 4);
+            p.Text("PowerPoint を開いているときは、先に保存して閉じてください。");
+            CheckBox data = p.Check("設定と記録も消す(&D)", false, 18);
+            f.Buttons(CloseRule.Free, null, null, "アンインストール(&U)", () => Work(f, data.Checked, result), CancelText, f.Close);
         }
 
-        static void Work(StepForm f, bool data, Action<int> result)
+        static void Work(WizardForm f, bool data, Action<int> result)
         {
-            f.Work("外しています…", () => Remove(data), ex =>
+            f.Work("アンインストール中", AppInfo.DisplayName + " をアンインストールしています。しばらくお待ちください。", "削除しています…", false, r => Remove(data), ex =>
             {
                 SetupException se = ex as SetupException;
                 result(ex == null ? ExitCodes.Ok : se == null ? ExitCodes.Failed : se.Code);
-                if (ex == null) f.Page("外しました", data ? "設定と記録も消しました。" : "設定と記録は残してあります。もう一度入れると、同じ設定で使えます。", "閉じる", f.Close, null, null);
-                else if (se != null && se.Code == ExitCodes.Busy) f.Page("先に閉じてください", ex.Message, "再試行", () => Work(f, data, result), "中止", f.Close);
-                else f.Page("外しきれませんでした", ex.Message, null, null, "閉じる", f.Close);
+                if (ex == null)
+                {
+                    WizardPage p = f.Inner("アンインストールが完了しました", AppInfo.DisplayName + " を、この PC から削除しました。");
+                    p.Text(data ? "設定と記録も消しました。" : "設定と記録は残してあります。もう一度インストールすると、同じ設定で使えます。", 4);
+                    f.Buttons(CloseRule.Free, null, null, FinishText, f.Close, null, null);
+                }
+                else if (se != null && se.Code == ExitCodes.Busy)
+                {
+                    f.Inner("アンインストールを始められません", "次のことを済ませてから「再試行」を押してください。").Text(ex.Message, 4);
+                    f.Buttons(CloseRule.Free, null, null, "再試行(&R)", () => Work(f, data, result), CancelText, f.Close);
+                }
+                else
+                {
+                    f.Inner("アンインストールできませんでした", "一部が残っています。").Text(ex.Message, 4);
+                    f.Buttons(CloseRule.Free, null, null, FinishText, f.Close, null, null);
+                }
             });
         }
 
@@ -111,7 +127,7 @@ namespace PptxEps.Setup
                 busy();
                 List<string> left = InstallCore.Uninstall(data, OwnTempDir());
                 if (left.Count > 0) throw new SetupException(ExitCodes.Failed, "次のものを消せませんでした。"
-                    + (File.Exists(Layout.Uninstaller) ? "Windows を再起動してから、もう一度「アプリ」の一覧から外してください。" : "手で消してください。") + "\n\n" + string.Join("\n", left.ToArray()));
+                    + (File.Exists(Layout.Uninstaller) ? "Windows を再起動してから、もう一度「アプリ」の一覧からアンインストールしてください。" : "手で消してください。") + "\n\n" + string.Join("\n", left.ToArray()));
             }
         }
 

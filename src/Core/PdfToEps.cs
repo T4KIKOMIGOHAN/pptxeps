@@ -36,6 +36,10 @@ namespace PptxEps.Core
         public readonly List<string> ImageShapes = new List<string>();
         /// <summary>太さを変えられる書体を使っていて、画面と違う太さになる図形（同じ形。理由は書体の名前）。</summary>
         public readonly List<string> WeightShapes = new List<string>();
+        /// <summary>この PC に見つからない書体を使っている図形（同じ形。理由は書体の名前）。</summary>
+        public readonly List<string> MissingShapes = new List<string>();
+        /// <summary>図形が多くて、上の 4 つを調べるのを途中でやめたか（注意に書く。できる EPS は変わらない）。</summary>
+        public bool ScanStopped;
     }
 
     public sealed class ConvertResult
@@ -64,7 +68,9 @@ namespace PptxEps.Core
 
         static readonly string[] Common = { "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE" };
 
-        static readonly string[] EpsArgs = Args(
+        // -q は付けない：書体の代わりを使ったこと、PDF の壊れた所を飛ばしたことを、-q だと何も言わずに「成功」で終わるため（PdfReport が読む）
+        static readonly string[] EpsArgs = {
+            "-dSAFER", "-dBATCH", "-dNOPAUSE",
             FontMap.Include, FontMap.Use, FontMap.Permit, // Times New Roman と Arial を、似た書体に替えずに描く
             "-sDEVICE=eps2write",
             "-dNoOutputFonts",            // 文字を図形（アウトライン）にする
@@ -73,7 +79,7 @@ namespace PptxEps.Core
             // 画像が入っても解像度を落とさない（圧縮のしかたは Ghostscript が画像ごとに選ぶ。
             // eps2write では圧縮のしかたを指定できない：9.52 で rangecheck になる）
             "-dDownsampleColorImages=false", "-dDownsampleGrayImages=false", "-dDownsampleMonoImages=false",
-            "-sOutputFile=out.eps", "in.pdf");
+            "-sOutputFile=out.eps", "in.pdf" };
         static readonly string[] BoxArgs = Args(FontMap.Include, FontMap.Use, FontMap.Permit, "-sDEVICE=bbox", "-dFirstPage=1", "-dLastPage=1", "in.pdf");
         static readonly string[] ProbeArgs = Args("-sDEVICE=bbox", "-dEPSCrop", "probe.eps");
 
@@ -176,7 +182,10 @@ namespace PptxEps.Core
             {
                 res.Gs = work.Gs;
                 TempDir t = work.Dir;
-                File.Copy(pdfPath, t.File("in.pdf"));
+                PdfReport.CheckFile(pdfPath); // 空・PDF でない・途中で切れたものは、書き換える前に止める
+                int stencils;
+                File.WriteAllBytes(t.File("in.pdf"), FontMap.RenameHelvetica(PdfStencil.Rewrite(File.ReadAllBytes(pdfPath), out stencils)));
+                if (stencils > 0) Log.Write("透明度の代わりに、型抜きで描くようにした画像: " + stencils + " 個");
 
                 // 1) 描かれている範囲を測る（白で塗っただけの部分は数えない）
                 // 2) EPS にする（文字はアウトライン化）
@@ -198,6 +207,9 @@ namespace PptxEps.Core
                 long convertMs = sw.ElapsedMilliseconds;
                 ct.ThrowIfCancellationRequested();
                 if (!rb.Ok) throw new ExportException("図の範囲を測れませんでした。\n" + rb.Describe());
+                PdfReport report = PdfReport.Read(re);
+                if (re.Ok && report.NoPages) throw new ExportException("PowerPoint が作った PDF を読めませんでした（" + (report.Password ? "パスワードが付いています" : "ページがありません") + "）。\n"
+                    + "プレゼンテーションにパスワードやアクセス制限が付いているときは、外してから書き出してください。");
                 BBox content;
                 res.HasContent = Ghostscript.TryParseBBoxOutput(rb.StdOut + "\n" + rb.StdErr, out content);
                 res.Content = content;
@@ -251,12 +263,14 @@ namespace PptxEps.Core
                 res.PageRasterized = EpsFile.IsPageRasterized(images, page, out res.RasterDpi);
                 if (images.Count > 0) Log.Write("画像: " + images.Count + " 個" + (res.PageRasterized ? "（ページ全体が画像、" + res.RasterDpi + " dpi）" : ""));
 
+                // 途中で切れていないか（ディスクがいっぱいのときなど）
+                if (!EpsFile.EndsWithEof(final)) throw new ExportException("できた EPS が途中で切れています。ディスクの空きを確かめてから、もう一度書き出してください。");
+
                 sw.Restart();
                 if (res.PageRasterized)
                 {
                     // ページ全体が画像になったときは、画像の白い部分も「描いた範囲」に数えられるので、範囲を比べても何もわからない。
-                    // しかも画像が大きく、描くだけで 1 秒以上かかる。最後まで書かれているかだけを見る
-                    if (!EpsFile.EndsWithEof(final)) throw new ExportException("できた EPS が途中で切れています。もう一度書き出してください。");
+                    // しかも画像が大きく、描くだけで 1 秒以上かかる。だから描かない（最後まで書かれているかは、上で見た）
                     Log.Write("外枠: " + res.FrameInt);
                 }
                 else
@@ -317,6 +331,14 @@ namespace PptxEps.Core
                     res.Warnings.Add("文字の太さが、画面と違っています: " + FormatNames(opt.WeightShapes) + "。"
                         + "太さを変えられる書体（可変フォント）は、PowerPoint が、選んだ太さではなく、もとの太さで書き出すためです。"
                         + "游ゴシックやメイリオなど、ほかの書体に替えると、画面どおりの太さになります。");
+                res.Warnings.AddRange(report.Warnings);
+                if (opt.MissingShapes.Count > 0)
+                    res.Warnings.Add("この PC に見つからない書体が使われています: " + FormatNames(opt.MissingShapes) + "。"
+                        + "PowerPoint が選んだ代わりの書体で入るので、作ったときと、字の形や幅が違うことがあります。"
+                        + "気になるときは、この PC にある書体に替えてください。");
+                if (opt.ScanStopped)
+                    res.Warnings.Add("図形が多いので、書体と効果の確認を途中でやめました（できた EPS には影響しません）。"
+                        + "太さの変わる書体や、この PC にない書体の注意が、出ていないことがあります。ビューアで見た目を確かめてください。");
                 if (EpsFile.ContainsFont(final))
                     res.Warnings.Add("一部の文字が、図形にならずに書体のまま入りました。");
 
@@ -329,7 +351,7 @@ namespace PptxEps.Core
         public static string ShapeLabel(string name, string reason)
         {
             string n = string.IsNullOrEmpty(name) ? "名前のない図形" : name.Replace("\r", " ").Replace("\n", " ");
-            if (n.Length > 40) n = n.Substring(0, 40) + "…";
+            if (n.Length > 40) n = Names.Cut(n, 40) + "…";
             return "「" + n + "」" + (string.IsNullOrEmpty(reason) ? "" : "（" + reason + "）");
         }
 

@@ -50,6 +50,9 @@ namespace PptxEps.Core
         static void Fix(string[] a, int i)
         {
             if (i < 0 || i >= a.Length || a[i].Length == 0) return;
+            // 「\\?\」の付いた形は、.NET の古いパスの扱い（ビューアはこちら）では開けないので、ふつうの形に直す
+            if (a[i].StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) a[i] = @"\\" + a[i].Substring(8);
+            else if (a[i].StartsWith(@"\\?\", StringComparison.Ordinal) && a[i].Length > 6 && a[i][5] == ':') a[i] = a[i].Substring(4);
             try { a[i] = Path.GetFullPath(a[i]); } catch (Exception) { }
         }
     }

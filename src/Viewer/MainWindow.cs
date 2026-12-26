@@ -429,6 +429,8 @@ namespace PptxEps.Viewer
         {
             if (ex is FileNotFoundException) return "ファイルが見つかりません。";
             if (ex is UnauthorizedAccessException) return "読む権限がありません。";
+            if (ex is PathTooLongException) return "ファイルの場所のパスが長すぎます（Windows の上限は 259 文字）。浅いフォルダに移すか、名前を短くしてください。";
+            if (ex is DirectoryNotFoundException) return "フォルダが見つかりません。ネットワークや USB のドライブなら、つながっているかを確かめてください。";
             if (ex is IOException) return "読めませんでした（ほかのソフトが使っているかもしれません）。\n" + ex.Message;
             return ex.Message;
         }
